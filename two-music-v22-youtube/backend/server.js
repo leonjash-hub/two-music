@@ -118,7 +118,8 @@ function findCookiesSource() {
 function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerClient = '' } = {}) {
   const args = [
     '--no-playlist',
-    '--js-runtimes', `node:${process.execPath}`
+    '--js-runtimes', `node:${process.execPath}`,
+    '--remote-components', 'ejs:github'
   ];
 
   if (playerClient) {
@@ -143,7 +144,7 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
 async function fetchInfoWithFallback(cleanUrl, tmpDir) {
   const hasCookies = Boolean(findCookiesSource());
   const strategies = [
-    { label: 'info-tv-safari', useCookies: hasCookies, playerClient: 'tv,web_safari,android' },
+    { label: 'info-tv-safari', useCookies: hasCookies, playerClient: 'tv,web_safari,mweb' },
     { label: 'info-vr-no-cookies', useCookies: false, playerClient: 'android_vr,tv,web_safari' },
     { label: 'info-default', useCookies: hasCookies, playerClient: '' }
   ];
@@ -172,33 +173,32 @@ async function fetchInfoWithFallback(cleanUrl, tmpDir) {
   throw lastErr || new Error('No se pudo obtener la información del video.');
 }
 
-// Reintenta con clientes alternativos si YouTube responde "Requested format is not available"
 async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
   const outTemplate = path.join(jobDir, 'track.%(ext)s');
   const hasCookies = Boolean(findCookiesSource());
 
   const strategies = [
     {
-      label: 'alt-clients-with-cookies',
+      label: 'tv-safari-cookies',
       useCookies: hasCookies,
-      playerClient: 'tv,web_safari,android,web',
-      formatSelector: 'ba/b/best'
+      playerClient: 'tv,web_safari,mweb',
+      formatSelector: 'bestaudio/best'
     },
     {
-      label: 'alt-clients-vr',
+      label: 'ios-vr-no-cookies',
       useCookies: false,
-      playerClient: 'android_vr,tv,web_safari',
-      formatSelector: 'ba/b/best'
+      playerClient: 'ios,android_vr,tv',
+      formatSelector: 'bestaudio/best'
     },
     {
-      label: 'default',
+      label: 'default-ejs-cookies',
       useCookies: hasCookies,
       playerClient: '',
-      formatSelector: 'bestaudio/best'
+      formatSelector: ''
     }
   ];
 
-  let lastErr;
+  const errors = [];
   for (const strat of strategies) {
     try {
       const args = [
@@ -207,7 +207,7 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
           cookieDir: jobDir,
           playerClient: strat.playerClient
         }),
-        '-f', strat.formatSelector,
+        ...(strat.formatSelector ? ['-f', strat.formatSelector] : []),
         '-x',
         '--audio-format', ext,
         '--audio-quality', isM4a ? '0' : bitrate,
@@ -219,7 +219,7 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
       await runYtDlp(args, 240000);
       return;
     } catch (err) {
-      lastErr = err;
+      errors.push(`[${strat.label}] ${err.message}`);
       console.warn(`[download strategy "${strat.label}" failed]:`, err.message);
       const partialFiles = await fsp.readdir(jobDir).catch(() => []);
       for (const f of partialFiles) {
@@ -229,13 +229,13 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
       }
     }
   }
-  throw lastErr;
+  throw new Error(errors[0] || 'No se pudo descargar ningún formato de audio.');
 }
 
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    version: '24',
+    version: '25',
     ytdlp: hasBinary('yt-dlp'),
     ffmpeg: hasBinary('ffmpeg'),
     cookiesConfigured: Boolean(findCookiesSource()),
