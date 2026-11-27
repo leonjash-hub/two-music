@@ -1,3 +1,5 @@
+'use strict';
+
 const express = require('express');
 const cors = require('cors');
 const { spawn, execFileSync } = require('child_process');
@@ -13,10 +15,32 @@ const MAX_DURATION_SECONDS = Number(process.env.MAX_DURATION_SECONDS) || 7200; /
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 3;
 let activeDownloads = 0;
 
+// CORS compatible con Cloudflare Pages (*.pages.dev), dominio personalizado o uso directo
+const configuredOrigins = (process.env.ALLOWED_ORIGIN || '')
+  .split(',')
+  .map((x) => x.trim())
+  .filter(Boolean);
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (configuredOrigins.length === 0) return true;
+  if (configuredOrigins.includes('*') || configuredOrigins.includes(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'https:' && u.hostname.endsWith('.pages.dev')) return true;
+    if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 app.use(cors({
-  origin: '*',
+  origin(origin, cb) {
+    cb(null, isOriginAllowed(origin));
+  },
   methods: ['GET', 'OPTIONS'],
-  exposedHeaders: ['Content-Disposition', 'Content-Length', 'X-Track-Title', 'X-Track-Author']
+  exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Track-Title', 'X-Track-Author']
 }));
 
 function hasBinary(cmd) {
@@ -76,6 +100,7 @@ function runYtDlp(args, timeoutMs = 45000) {
       clearTimeout(timer);
       if (timedOut) return reject(new Error('Tiempo de espera agotado al procesar el video.'));
       if (code !== 0) {
+        console.error('[yt-dlp stderr]\n' + stderr.trim());
         const cleanErr = stderr.split('\n').filter(Boolean).slice(-2).join(' ').trim();
         return reject(new Error(cleanErr || `yt-dlp finalizó con código ${code}`));
       }
@@ -84,34 +109,110 @@ function runYtDlp(args, timeoutMs = 45000) {
   });
 }
 
-function getExtraYtDlpArgs() {
+function findCookiesSource() {
+  return [process.env.YT_COOKIES_PATH, '/etc/secrets/cookies.txt'].find(
+    (p) => p && fs.existsSync(p)
+  ) || null;
+}
+
+function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerClient = '' } = {}) {
   const args = [
     '--no-playlist',
-    '--no-warnings',
     '--js-runtimes', `node:${process.execPath}`,
     '--remote-components', 'ejs:github'
   ];
-  const sourceCookies = [process.env.YT_COOKIES_PATH, '/etc/secrets/cookies.txt'].find(
-    (p) => p && fs.existsSync(p)
-  );
-  if (sourceCookies) {
-    const writableCookies = path.join(os.tmpdir(), 'yt-cookies.txt');
-    try {
-      fs.copyFileSync(sourceCookies, writableCookies);
-      args.push('--cookies', writableCookies);
-    } catch {
-      args.push('--cookies', sourceCookies);
+
+  if (playerClient) {
+    args.push('--extractor-args', `youtube:player_client=${playerClient}`);
+  }
+
+  if (useCookies) {
+    const sourceCookies = findCookiesSource();
+    if (sourceCookies) {
+      const writableCookies = path.join(cookieDir, `cookies-${crypto.randomBytes(4).toString('hex')}.txt`);
+      try {
+        fs.copyFileSync(sourceCookies, writableCookies);
+        args.push('--cookies', writableCookies);
+      } catch {
+        args.push('--cookies', sourceCookies);
+      }
     }
   }
   return args;
 }
 
+// Reintenta con clientes alternativos si YouTube responde "Requested format is not available"
+async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
+  const outTemplate = path.join(jobDir, 'track.%(ext)s');
+  const hasCookies = Boolean(findCookiesSource());
+
+  const strategies = [
+    {
+      label: 'default',
+      useCookies: hasCookies,
+      playerClient: '',
+      formatSelector: 'bestaudio/best'
+    },
+    {
+      label: 'alt-clients-with-cookies',
+      useCookies: hasCookies,
+      playerClient: 'tv,web_safari,android,web',
+      formatSelector: 'ba/b/best'
+    },
+    ...(hasCookies ? [{
+      label: 'alt-clients-no-cookies',
+      useCookies: false,
+      playerClient: 'android_vr,tv,web_safari',
+      formatSelector: 'ba/b/best'
+    }] : [{
+      label: 'alt-clients-vr',
+      useCookies: false,
+      playerClient: 'android_vr,tv,web_safari',
+      formatSelector: 'ba/b/best'
+    }])
+  ];
+
+  let lastErr;
+  for (const strat of strategies) {
+    try {
+      const args = [
+        ...getBaseYtDlpArgs({
+          useCookies: strat.useCookies,
+          cookieDir: jobDir,
+          playerClient: strat.playerClient
+        }),
+        '-f', strat.formatSelector,
+        '-x',
+        '--audio-format', ext,
+        '--audio-quality', isM4a ? '0' : bitrate,
+        '--max-filesize', '150M',
+        '-o', outTemplate,
+        cleanUrl
+      ];
+
+      await runYtDlp(args, 240000);
+      return;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[download strategy "${strat.label}" failed]:`, err.message);
+      const partialFiles = await fsp.readdir(jobDir).catch(() => []);
+      for (const f of partialFiles) {
+        if (f.startsWith('track.')) {
+          await fsp.rm(path.join(jobDir, f), { force: true }).catch(() => {});
+        }
+      }
+    }
+  }
+  throw lastErr;
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    version: '22',
+    version: '23',
     ytdlp: hasBinary('yt-dlp'),
     ffmpeg: hasBinary('ffmpeg'),
+    cookiesConfigured: Boolean(findCookiesSource()),
     activeDownloads
   });
 });
@@ -121,9 +222,11 @@ app.get('/api/info', async (req, res) => {
   if (!cleanUrl) {
     return res.status(400).json({ ok: false, error: 'Enlace de YouTube no válido.' });
   }
+  const tmpDir = path.join(os.tmpdir(), 'twomusic-info-' + crypto.randomBytes(6).toString('hex'));
   try {
+    await fsp.mkdir(tmpDir, { recursive: true });
     const { stdout } = await runYtDlp([
-      ...getExtraYtDlpArgs(),
+      ...getBaseYtDlpArgs({ useCookies: true, cookieDir: tmpDir }),
       '--dump-single-json',
       '--skip-download',
       cleanUrl
@@ -139,11 +242,13 @@ app.get('/api/info', async (req, res) => {
       title: data.track || data.title || 'Audio de YouTube',
       author: data.artist || data.uploader || data.channel || 'YouTube',
       duration,
-      thumbnail: data.thumbnail || (data.id ? `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg` : '')
+      thumbnail: data.id ? `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg` : (data.thumbnail || '')
     });
   } catch (err) {
     console.error('[info error]', err.message);
     return res.status(500).json({ ok: false, error: 'No se pudo leer el video: ' + err.message });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
@@ -177,7 +282,7 @@ app.get('/api/download', async (req, res) => {
     return res.status(429).json({ ok: false, error: 'El servidor está procesando otras descargas. Intenta de nuevo en unos segundos.' });
   }
 
-  const format = String(req.query.format || 'mp3-192').toLowerCase();
+  const format = String(req.query.format || 'm4a').toLowerCase();
   const isM4a = format === 'm4a';
   const bitrate = format === 'mp3-320' ? '320K' : '192K';
   const ext = isM4a ? 'm4a' : 'mp3';
@@ -192,22 +297,11 @@ app.get('/api/download', async (req, res) => {
 
   try {
     await fsp.mkdir(jobDir, { recursive: true });
-    const outTemplate = path.join(jobDir, 'track.%(ext)s');
-    const args = [
-      ...getExtraYtDlpArgs(),
-      '-f', 'bestaudio/best',
-      '-x',
-      '--audio-format', ext,
-      '--audio-quality', isM4a ? '0' : bitrate,
-      '--max-filesize', '150M',
-      '-o', outTemplate,
-      cleanUrl
-    ];
-
-    await runYtDlp(args, 240000);
+    await downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir });
 
     const files = await fsp.readdir(jobDir);
-    const audioFile = files.find((f) => f.endsWith('.' + ext)) || files[0];
+    const audioFile = files.find((f) => f.startsWith('track.') && f.endsWith('.' + ext))
+      || files.find((f) => f.startsWith('track.'));
     if (!audioFile) {
       throw new Error('No se generó ningún archivo de audio.');
     }
@@ -238,7 +332,7 @@ app.get('/api/download', async (req, res) => {
   }
 });
 
-// Si se despliega todo junto (Render / Railway), sirve también la app web Two Music
+// Sirve la app web Two Music si se despliega en el mismo servidor
 const frontendDir = path.resolve(__dirname, '..');
 if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
   app.use(express.static(frontendDir, {
@@ -250,25 +344,3 @@ if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Two Music YouTube Backend escuchando en http://0.0.0.0:${PORT}`);
 });
-function descargarMP3AlCelular(blob, nombreArchivo) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${nombreArchivo}.mp3`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
-
-
-
-
-
-
-
-
-
-
-
-}
