@@ -85,7 +85,12 @@ function runYtDlp(args, timeoutMs = 45000) {
 }
 
 function getExtraYtDlpArgs() {
-  const args = ['--no-playlist', '--no-warnings'];
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--js-runtimes', `node:${process.execPath}`,
+    '--remote-components', 'ejs:github'
+  ];
   const sourceCookies = [process.env.YT_COOKIES_PATH, '/etc/secrets/cookies.txt'].find(
     (p) => p && fs.existsSync(p)
   );
@@ -122,7 +127,7 @@ app.get('/api/info', async (req, res) => {
       '--dump-single-json',
       '--skip-download',
       cleanUrl
-    ], 35000);
+    ], 45000);
     const data = JSON.parse(stdout);
     const duration = Number(data.duration || 0);
     if (duration > MAX_DURATION_SECONDS) {
@@ -190,6 +195,7 @@ app.get('/api/download', async (req, res) => {
     const outTemplate = path.join(jobDir, 'track.%(ext)s');
     const args = [
       ...getExtraYtDlpArgs(),
+      '-f', 'bestaudio/best',
       '-x',
       '--audio-format', ext,
       '--audio-quality', isM4a ? '0' : bitrate,
