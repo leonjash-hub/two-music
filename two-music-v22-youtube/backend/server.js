@@ -86,8 +86,17 @@ function runYtDlp(args, timeoutMs = 45000) {
 
 function getExtraYtDlpArgs() {
   const args = ['--no-playlist', '--no-warnings'];
-  if (process.env.YT_COOKIES_PATH && fs.existsSync(process.env.YT_COOKIES_PATH)) {
-    args.push('--cookies', process.env.YT_COOKIES_PATH);
+  const sourceCookies = [process.env.YT_COOKIES_PATH, '/etc/secrets/cookies.txt'].find(
+    (p) => p && fs.existsSync(p)
+  );
+  if (sourceCookies) {
+    const writableCookies = path.join(os.tmpdir(), 'yt-cookies.txt');
+    try {
+      fs.copyFileSync(sourceCookies, writableCookies);
+      args.push('--cookies', writableCookies);
+    } catch {
+      args.push('--cookies', sourceCookies);
+    }
   }
   return args;
 }
