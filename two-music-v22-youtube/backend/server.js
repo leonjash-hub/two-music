@@ -199,4 +199,168 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
   ];
 
   let lastErr;
-  for (const strat
+  for (const strat of strategies) {
+    try {
+      const args = [
+        ...getBaseYtDlpArgs({
+          useCookies: strat.useCookies,
+          cookieDir: jobDir,
+          playerClient: strat.playerClient
+        }),
+        '-f', strat.formatSelector,
+        '-x',
+        '--audio-format', ext,
+        '--audio-quality', isM4a ? '0' : bitrate,
+        '--max-filesize', '150M',
+        '-o', outTemplate,
+        cleanUrl
+      ];
+
+      await runYtDlp(args, 240000);
+      return;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[download strategy "${strat.label}" failed]:`, err.message);
+      const partialFiles = await fsp.readdir(jobDir).catch(() => []);
+      for (const f of partialFiles) {
+        if (f.startsWith('track.')) {
+          await fsp.rm(path.join(jobDir, f), { force: true }).catch(() => {});
+        }
+      }
+    }
+  }
+  throw lastErr;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    version: '24',
+    ytdlp: hasBinary('yt-dlp'),
+    ffmpeg: hasBinary('ffmpeg'),
+    cookiesConfigured: Boolean(findCookiesSource()),
+    activeDownloads
+  });
+});
+
+app.get('/api/info', async (req, res) => {
+  const cleanUrl = validateYouTubeUrl(req.query.url);
+  if (!cleanUrl) {
+    return res.status(400).json({ ok: false, error: 'Enlace de YouTube no válido.' });
+  }
+  const tmpDir = path.join(os.tmpdir(), 'twomusic-info-' + crypto.randomBytes(6).toString('hex'));
+  try {
+    await fsp.mkdir(tmpDir, { recursive: true });
+    const data = await fetchInfoWithFallback(cleanUrl, tmpDir);
+    const duration = Number(data.duration || 0);
+    if (duration > MAX_DURATION_SECONDS) {
+      return res.status(400).json({ ok: false, error: 'El video supera la duración máxima permitida (2 horas).' });
+    }
+    return res.json({
+      ok: true,
+      id: data.id || '',
+      title: data.track || data.title || 'Audio de YouTube',
+      author: data.artist || data.uploader || data.channel || 'YouTube',
+      duration,
+      thumbnail: data.id ? `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg` : (data.thumbnail || '')
+    });
+  } catch (err) {
+    console.error('[info error]', err.message);
+    return res.status(500).json({ ok: false, error: 'No se pudo leer el video: ' + err.message });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+app.get('/api/thumbnail', async (req, res) => {
+  const raw = String(req.query.url || '').trim();
+  let u;
+  try { u = new URL(raw); } catch { return res.status(400).end(); }
+  const allowed = ['i.ytimg.com', 'img.youtube.com', 'i9.ytimg.com', 'lh3.googleusercontent.com'];
+  if (u.protocol !== 'https:' || !allowed.includes(u.hostname.toLowerCase())) {
+    return res.status(403).end();
+  }
+  try {
+    const upstream = await fetch(u.href);
+    if (!upstream.ok) return res.status(upstream.status).end();
+    const ct = upstream.headers.get('content-type') || 'image/jpeg';
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buf);
+  } catch {
+    res.status(502).end();
+  }
+});
+
+app.get('/api/download', async (req, res) => {
+  const cleanUrl = validateYouTubeUrl(req.query.url);
+  if (!cleanUrl) {
+    return res.status(400).json({ ok: false, error: 'Enlace de YouTube no válido.' });
+  }
+  if (activeDownloads >= MAX_CONCURRENT) {
+    return res.status(429).json({ ok: false, error: 'El servidor está procesando otras descargas. Intenta de nuevo en unos segundos.' });
+  }
+
+  const format = String(req.query.format || 'm4a').toLowerCase();
+  const isM4a = format === 'm4a';
+  const bitrate = format === 'mp3-320' ? '320K' : '192K';
+  const ext = isM4a ? 'm4a' : 'mp3';
+  const mime = isM4a ? 'audio/mp4' : 'audio/mpeg';
+
+  const jobDir = path.join(os.tmpdir(), 'twomusic-' + crypto.randomBytes(8).toString('hex'));
+  activeDownloads++;
+
+  const cleanup = async () => {
+    try { await fsp.rm(jobDir, { recursive: true, force: true }); } catch {}
+  };
+
+  try {
+    await fsp.mkdir(jobDir, { recursive: true });
+    await downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir });
+
+    const files = await fsp.readdir(jobDir);
+    const audioFile = files.find((f) => f.startsWith('track.') && f.endsWith('.' + ext))
+      || files.find((f) => f.startsWith('track.'));
+    if (!audioFile) {
+      throw new Error('No se generó ningún archivo de audio.');
+    }
+
+    const fullPath = path.join(jobDir, audioFile);
+    const stat = await fsp.stat(fullPath);
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="two-music-track.${ext}"`);
+
+    const stream = fs.createReadStream(fullPath);
+    res.on('close', cleanup);
+    stream.on('error', (err) => {
+      console.error('[stream error]', err.message);
+      cleanup();
+      if (!res.headersSent) res.status(500).json({ ok: false, error: 'Error al enviar el audio.' });
+    });
+    stream.pipe(res);
+  } catch (err) {
+    console.error('[download error]', err.message);
+    await cleanup();
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: 'No se pudo descargar el audio: ' + err.message });
+    }
+  } finally {
+    activeDownloads = Math.max(0, activeDownloads - 1);
+  }
+});
+
+// Sirve la app web Two Music si se despliega en el mismo servidor
+const frontendDir = path.resolve(__dirname, '..');
+if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
+  app.use(express.static(frontendDir, {
+    index: 'index.html',
+    extensions: ['html']
+  }));
+}
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Two Music YouTube Backend escuchando en http://0.0.0.0:${PORT}`);
+});
