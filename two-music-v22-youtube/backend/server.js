@@ -250,3 +250,25 @@ if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Two Music YouTube Backend escuchando en http://0.0.0.0:${PORT}`);
 });
+function descargarMP3AlCelular(blob, nombreArchivo) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${nombreArchivo}.mp3`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+
+
+
+
+
+
+
+
+
+
+}
