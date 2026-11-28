@@ -11,7 +11,7 @@ const crypto = require('crypto');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
-const MAX_DURATION_SECONDS = Number(process.env.MAX_DURATION_SECONDS) || 7200; // 2 horas
+const MAX_DURATION_SECONDS = Number(process.env.MAX_DURATION_SECONDS) || 7200;
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 3;
 let activeDownloads = 0;
 
@@ -50,7 +50,7 @@ function getBinaryVersion(cmd) {
   }
 }
 
-function validateYouTubeUrl(raw) {
+function extractVideoId(raw) {
   if (!raw || typeof raw !== 'string') return null;
   let u;
   try {
@@ -62,19 +62,22 @@ function validateYouTubeUrl(raw) {
   const host = u.hostname.replace(/^(www|m|music)\./i, '').toLowerCase();
   if (host === 'youtu.be') {
     const id = u.pathname.split('/').filter(Boolean)[0];
-    if (!id || !/^[A-Za-z0-9_-]{6,20}$/.test(id)) return null;
-    return `https://www.youtube.com/watch?v=${id}`;
+    return id && /^[A-Za-z0-9_-]{6,20}$/.test(id) ? id : null;
   }
   if (host === 'youtube.com') {
     if (u.pathname === '/watch') {
       const id = u.searchParams.get('v');
-      if (!id || !/^[A-Za-z0-9_-]{6,20}$/.test(id)) return null;
-      return `https://www.youtube.com/watch?v=${id}`;
+      return id && /^[A-Za-z0-9_-]{6,20}$/.test(id) ? id : null;
     }
     const m = u.pathname.match(/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{6,20})/);
-    if (m) return `https://www.youtube.com/watch?v=${m[1]}`;
+    if (m) return m[1];
   }
   return null;
+}
+
+function validateYouTubeUrl(raw) {
+  const id = extractVideoId(raw);
+  return id ? `https://www.youtube.com/watch?v=${id}` : null;
 }
 
 function runYtDlp(args, timeoutMs = 45000) {
@@ -98,7 +101,6 @@ function runYtDlp(args, timeoutMs = 45000) {
       clearTimeout(timer);
       if (timedOut) return reject(new Error('Tiempo de espera agotado al procesar el video.'));
       if (code !== 0) {
-        console.error('[yt-dlp stderr]\n' + stderr.trim());
         const cleanErr = stderr
           .split('\n')
           .filter((l) => l.includes('ERROR:'))
@@ -106,6 +108,27 @@ function runYtDlp(args, timeoutMs = 45000) {
         return reject(new Error(cleanErr.trim() || `yt-dlp finalizó con código ${code}`));
       }
       resolve({ stdout, stderr });
+    });
+  });
+}
+
+function runFfmpegConvert(inputUrlOrPath, outPath, { isM4a, bitrate }) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-y',
+      '-i', inputUrlOrPath,
+      '-vn',
+      ...(isM4a ? ['-c:a', 'aac', '-b:a', '192k'] : ['-c:a', 'libmp3lame', '-b:a', bitrate.toLowerCase()]),
+      outPath
+    ];
+    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 180000);
+    proc.stderr.on('data', (c) => { stderr += c.toString(); });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return reject(new Error('Error al convertir audio con ffmpeg.'));
+      resolve();
     });
   });
 }
@@ -124,11 +147,14 @@ function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerC
     '--remote-components', 'ejs:github'
   ];
 
+  if (process.env.YT_PROXY) {
+    args.push('--proxy', process.env.YT_PROXY.trim());
+  }
+
   if (playerClient) {
     args.push('--extractor-args', `youtube:player_client=${playerClient}`);
   }
 
-  // Solo pasar cookies a clientes web compatibles para evitar invalidación inmediata
   if (useCookies) {
     const sourceCookies = findCookiesSource();
     if (sourceCookies) {
@@ -144,15 +170,128 @@ function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerC
   return args;
 }
 
-async function fetchInfoWithFallback(cleanUrl, tmpDir) {
-  const hasCookies = Boolean(findCookiesSource());
-  const strategies = [
-    { label: 'info-vr-no-cookies', useCookies: false, playerClient: 'android_vr,ios,tv_embedded' },
-    { label: 'info-mweb-no-cookies', useCookies: false, playerClient: 'mweb,web_safari' },
-    ...(hasCookies ? [{ label: 'info-web-cookies', useCookies: true, playerClient: 'web,mweb' }] : [])
+// Respaldo 1: Instancias Piped / Invidious cuando la IP de Render está bloqueada por YouTube
+async function fetchFromPipedOrInvidious(videoId) {
+  const pipedInstances = [
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.adminforge.de',
+    'https://api.piped.private.coffee',
+    'https://pipedapi.nosebs.ru'
   ];
 
-  const errors = [];
+  for (const base of pipedInstances) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 9000);
+      const r = await fetch(`${base}/streams/${videoId}`, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      clearTimeout(t);
+      if (!r.ok) continue;
+      const data = await r.json();
+      if (data && Array.isArray(data.audioStreams) && data.audioStreams.length > 0) {
+        const sorted = [...data.audioStreams].sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        return {
+          title: data.title || 'Audio de YouTube',
+          author: data.uploader || 'YouTube',
+          duration: Number(data.duration || 0),
+          audioUrl: sorted[0].url
+        };
+      }
+    } catch {
+      // Probar siguiente instancia
+    }
+  }
+
+  const invidiousInstances = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be'
+  ];
+
+  for (const base of invidiousInstances) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 9000);
+      const r = await fetch(`${base}/api/v1/videos/${videoId}`, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      clearTimeout(t);
+      if (!r.ok) continue;
+      const data = await r.json();
+      const audios = (data.adaptiveFormats || []).filter((f) => String(f.type || '').startsWith('audio/'));
+      if (audios.length > 0) {
+        audios.sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+        return {
+          title: data.title || 'Audio de YouTube',
+          author: data.author || 'YouTube',
+          duration: Number(data.lengthSeconds || 0),
+          audioUrl: audios[0].url
+        };
+      }
+    } catch {
+      // Probar siguiente instancia
+    }
+  }
+
+  return null;
+}
+
+// Respaldo 2: API Cobalt compatible
+async function fetchFromCobalt(cleanUrl, { isM4a, bitrate }) {
+  const cobaltInstances = [
+    process.env.COBALT_API_URL,
+    'https://api.cobalt.tools'
+  ].filter(Boolean);
+
+  for (const base of cobaltInstances) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 12000);
+      const r = await fetch(base.endsWith('/') ? base : `${base}/`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          url: cleanUrl,
+          downloadMode: 'audio',
+          audioFormat: isM4a ? 'm4a' : 'mp3',
+          audioBitrate: isM4a ? '128' : (bitrate === '320K' ? '320' : '192')
+        })
+      });
+      clearTimeout(t);
+      if (!r.ok) continue;
+      const data = await r.json();
+      if (data && data.url) return data.url;
+    } catch {
+      // Probar siguiente
+    }
+  }
+  return null;
+}
+
+async function fetchInfoWithFallback(cleanUrl, videoId, tmpDir) {
+  // 1. Intentar metadatos ligeros vía oEmbed de YouTube (nunca bloquea IP) + Piped para duración
+  const piped = await fetchFromPipedOrInvidious(videoId);
+  if (piped) {
+    return {
+      id: videoId,
+      title: piped.title,
+      author: piped.author,
+      duration: piped.duration
+    };
+  }
+
+  // 2. Intentar yt-dlp
+  const strategies = [
+    { label: 'info-vr', useCookies: false, playerClient: 'android_vr,ios' },
+    { label: 'info-web', useCookies: Boolean(findCookiesSource()), playerClient: 'web,mweb' }
+  ];
   for (const strat of strategies) {
     try {
       const { stdout } = await runYtDlp([
@@ -165,109 +304,129 @@ async function fetchInfoWithFallback(cleanUrl, tmpDir) {
         '--skip-download',
         '--ignore-no-formats-error',
         cleanUrl
-      ], 45000);
+      ], 30000);
       const data = JSON.parse(stdout);
-      if (data && (data.title || data.id)) return data;
-    } catch (err) {
-      errors.push(`[${strat.label}] ${err.message}`);
-      console.warn(`[info strategy "${strat.label}" failed]:`, err.message);
+      if (data && (data.title || data.id)) {
+        return {
+          id: data.id || videoId,
+          title: data.track || data.title || 'Audio de YouTube',
+          author: data.artist || data.uploader || data.channel || 'YouTube',
+          duration: Number(data.duration || 0)
+        };
+      }
+    } catch {
+      // Continuar
     }
   }
-  throw new Error(errors.join(' | ') || 'No se pudo obtener la información del video.');
+
+  // 3. Fallback oEmbed oficial de YouTube para título y autor
+  try {
+    const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(cleanUrl)}&format=json`);
+    if (oe.ok) {
+      const d = await oe.json();
+      return {
+        id: videoId,
+        title: d.title || 'Audio de YouTube',
+        author: d.author_name || 'YouTube',
+        duration: 0
+      };
+    }
+  } catch {}
+
+  throw new Error('No se pudo leer la información del video.');
 }
 
-async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
+async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jobDir }) {
+  const outPath = path.join(jobDir, `track.${ext}`);
   const outTemplate = path.join(jobDir, 'track.%(ext)s');
   const hasCookies = Boolean(findCookiesSource());
 
+  // 1. Si hay proxy configurado o IP limpia, intentar yt-dlp primero
   const strategies = [
-    {
-      label: 'vr-ios-no-cookies',
-      useCookies: false,
-      playerClient: 'android_vr,ios,tv_embedded',
-      formatSelector: 'bestaudio/best'
-    },
-    {
-      label: 'mweb-safari-no-cookies',
-      useCookies: false,
-      playerClient: 'mweb,web_safari',
-      formatSelector: 'bestaudio/best'
-    },
-    ...(hasCookies ? [{
-      label: 'web-cookies',
-      useCookies: true,
-      playerClient: 'web,mweb',
-      formatSelector: 'bestaudio/best'
-    }] : [])
+    { label: 'vr-ios', useCookies: false, playerClient: 'android_vr,ios' },
+    ...(hasCookies ? [{ label: 'web-cookies', useCookies: true, playerClient: 'web,mweb' }] : [])
   ];
 
   const errors = [];
   for (const strat of strategies) {
     try {
-      const args = [
+      await runYtDlp([
         ...getBaseYtDlpArgs({
           useCookies: strat.useCookies,
           cookieDir: jobDir,
           playerClient: strat.playerClient
         }),
-        '-f', strat.formatSelector,
+        '-f', 'bestaudio/best',
         '-x',
         '--audio-format', ext,
         '--audio-quality', isM4a ? '0' : bitrate,
         '--max-filesize', '150M',
         '-o', outTemplate,
         cleanUrl
-      ];
-
-      await runYtDlp(args, 240000);
+      ], 120000);
       return;
     } catch (err) {
       errors.push(`[${strat.label}] ${err.message}`);
-      console.warn(`[download strategy "${strat.label}" failed]:`, err.message);
       const partialFiles = await fsp.readdir(jobDir).catch(() => []);
       for (const f of partialFiles) {
-        if (f.startsWith('track.')) {
-          await fsp.rm(path.join(jobDir, f), { force: true }).catch(() => {});
-        }
+        if (f.startsWith('track.')) await fsp.rm(path.join(jobDir, f), { force: true }).catch(() => {});
       }
     }
   }
-  throw new Error(errors.join(' | ') || 'No se pudo descargar ningún formato de audio.');
+
+  // 2. Respaldo Piped / Invidious + conversión local con ffmpeg
+  const piped = await fetchFromPipedOrInvidious(videoId);
+  if (piped && piped.audioUrl) {
+    await runFfmpegConvert(piped.audioUrl, outPath, { isM4a, bitrate });
+    return;
+  }
+
+  // 3. Respaldo Cobalt
+  const cobaltUrl = await fetchFromCobalt(cleanUrl, { isM4a, bitrate });
+  if (cobaltUrl) {
+    await runFfmpegConvert(cobaltUrl, outPath, { isM4a, bitrate });
+    return;
+  }
+
+  throw new Error(
+    'YouTube bloqueó la IP del servidor de Render y los espejos públicos están saturados. Configura la variable YT_PROXY en Render o intenta de nuevo en unos minutos.'
+  );
 }
 
 app.get('/api/health', (_req, res) => {
   const ytdlpVersion = getBinaryVersion('yt-dlp');
   res.json({
     ok: true,
-    version: '26',
+    version: '27',
     ytdlp: Boolean(ytdlpVersion),
     ytdlpVersion,
     ffmpeg: Boolean(getBinaryVersion('ffmpeg')),
     cookiesConfigured: Boolean(findCookiesSource()),
+    proxyConfigured: Boolean(process.env.YT_PROXY),
     activeDownloads
   });
 });
 
 app.get('/api/info', async (req, res) => {
-  const cleanUrl = validateYouTubeUrl(req.query.url);
+  const videoId = extractVideoId(req.query.url);
+  const cleanUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : null;
   if (!cleanUrl) {
     return res.status(400).json({ ok: false, error: 'Enlace de YouTube no válido.' });
   }
   const tmpDir = path.join(os.tmpdir(), 'twomusic-info-' + crypto.randomBytes(6).toString('hex'));
   try {
     await fsp.mkdir(tmpDir, { recursive: true });
-    const data = await fetchInfoWithFallback(cleanUrl, tmpDir);
-    const duration = Number(data.duration || 0);
-    if (duration > MAX_DURATION_SECONDS) {
+    const info = await fetchInfoWithFallback(cleanUrl, videoId, tmpDir);
+    if (info.duration > MAX_DURATION_SECONDS) {
       return res.status(400).json({ ok: false, error: 'El video supera la duración máxima permitida (2 horas).' });
     }
     return res.json({
       ok: true,
-      id: data.id || '',
-      title: data.track || data.title || 'Audio de YouTube',
-      author: data.artist || data.uploader || data.channel || 'YouTube',
-      duration,
-      thumbnail: data.id ? `https://i.ytimg.com/vi/${data.id}/hqdefault.jpg` : (data.thumbnail || '')
+      id: videoId,
+      title: info.title,
+      author: info.author,
+      duration: info.duration,
+      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
     });
   } catch (err) {
     console.error('[info error]', err.message);
@@ -299,7 +458,8 @@ app.get('/api/thumbnail', async (req, res) => {
 });
 
 app.get('/api/download', async (req, res) => {
-  const cleanUrl = validateYouTubeUrl(req.query.url);
+  const videoId = extractVideoId(req.query.url);
+  const cleanUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : null;
   if (!cleanUrl) {
     return res.status(400).json({ ok: false, error: 'Enlace de YouTube no válido.' });
   }
@@ -322,7 +482,7 @@ app.get('/api/download', async (req, res) => {
 
   try {
     await fsp.mkdir(jobDir, { recursive: true });
-    await downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir });
+    await downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jobDir });
 
     const files = await fsp.readdir(jobDir);
     const audioFile = files.find((f) => f.startsWith('track.') && f.endsWith('.' + ext))
