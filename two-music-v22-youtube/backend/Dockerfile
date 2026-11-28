@@ -3,17 +3,18 @@ FROM node:20-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
+    python3-pip \
     ca-certificates \
     curl \
-    && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
+    && pip3 install --no-cache-dir --break-system-packages -U yt-dlp bgutil-ytdlp-pot-provider \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY package*.json ./
-RUN npm install --omit=dev
+COPY backend/package*.json ./backend/
+RUN cd backend && npm install --omit=dev
 COPY . .
 
 ENV PORT=3001
 EXPOSE 3001
+WORKDIR /app/backend
 CMD ["npm", "start"]
