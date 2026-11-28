@@ -144,7 +144,10 @@ function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerC
   const args = [
     '--no-playlist',
     '--no-check-certificates',
+    '--force-ipv4',
     '--socket-timeout', '15',
+    '--retries', '2',
+    '--fragment-retries', '2',
     '--js-runtimes', `node:${process.execPath}`,
     '--remote-components', 'ejs:github'
   ];
@@ -244,7 +247,7 @@ async function fetchInfoWithFallback(cleanUrl, videoId, tmpDir) {
   for (const proxyUrl of proxyCandidates) {
     try {
       const { stdout } = await runYtDlp([
-        ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir, playerClient: 'android_vr,ios', proxyUrl }),
+        ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir, playerClient: 'tv_embedded,web_safari', proxyUrl }),
         '--dump-single-json',
         '--skip-download',
         '--ignore-no-formats-error',
@@ -279,29 +282,25 @@ async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jo
   const proxies = getProxyPool();
   const hasCookies = Boolean(findCookiesSource());
 
-  // Construye intentos rotando por cada proxy configurado
+  // Clientes separados para evitar que un 403 en android_vr bloquee los demás
   const attempts = [];
   if (proxies.length > 0) {
-    proxies.forEach((proxyUrl, idx) => {
-      attempts.push({
-        label: `proxy#${idx + 1}-vr`,
-        useCookies: false,
-        playerClient: 'android_vr,ios,mweb',
-        proxyUrl
-      });
-    });
+    attempts.push({ label: 'p1-tv', useCookies: false, playerClient: 'tv_embedded', proxyUrl: proxies[0] });
+    attempts.push({ label: 'p1-safari', useCookies: false, playerClient: 'web_safari', proxyUrl: proxies[0] });
+    if (proxies[1]) {
+      attempts.push({ label: 'p2-tv', useCookies: false, playerClient: 'tv_embedded,ios', proxyUrl: proxies[1] });
+    }
+    if (proxies[2]) {
+      attempts.push({ label: 'p3-vr', useCookies: false, playerClient: 'android_vr,web_safari', proxyUrl: proxies[2] });
+    }
     if (hasCookies) {
-      attempts.push({
-        label: 'proxy#1-cookies',
-        useCookies: true,
-        playerClient: 'web,mweb',
-        proxyUrl: proxies[0]
-      });
+      attempts.push({ label: 'p1-web-cookies', useCookies: true, playerClient: 'web', proxyUrl: proxies[0] });
     }
   } else {
-    attempts.push({ label: 'direct-vr', useCookies: false, playerClient: 'android_vr,ios', proxyUrl: '' });
+    attempts.push({ label: 'direct-tv', useCookies: false, playerClient: 'tv_embedded', proxyUrl: '' });
+    attempts.push({ label: 'direct-safari', useCookies: false, playerClient: 'web_safari', proxyUrl: '' });
     if (hasCookies) {
-      attempts.push({ label: 'direct-cookies', useCookies: true, playerClient: 'web,mweb', proxyUrl: '' });
+      attempts.push({ label: 'direct-cookies', useCookies: true, playerClient: 'web', proxyUrl: '' });
     }
   }
 
@@ -315,14 +314,14 @@ async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jo
           playerClient: attempt.playerClient,
           proxyUrl: attempt.proxyUrl
         }),
-        '-f', 'bestaudio/best',
+        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
         '-x',
         '--audio-format', ext,
         '--audio-quality', isM4a ? '0' : bitrate,
         '--max-filesize', '150M',
         '-o', outTemplate,
         cleanUrl
-      ], 90000);
+      ], 60000);
       return;
     } catch (err) {
       errors.push(`[${attempt.label}] ${err.message}`);
@@ -334,15 +333,13 @@ async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jo
     }
   }
 
-  // Respaldo Piped / Invidious si todos los proxies fallan
   const piped = await fetchFromPipedOrInvidious(videoId);
   if (piped && piped.audioUrl) {
     await runFfmpegConvert(piped.audioUrl, outPath, { isM4a, bitrate });
     return;
   }
 
-  // Mostrar el error real del primer intento para diagnóstico claro
-  throw new Error(errors[0] || 'No se pudo descargar el audio.');
+  throw new Error(errors.slice(0, 3).join(' | ') || 'No se pudo descargar el audio.');
 }
 
 app.get('/api/health', (_req, res) => {
@@ -351,7 +348,7 @@ app.get('/api/health', (_req, res) => {
   const proxies = getProxyPool();
   res.json({
     ok: true,
-    version: '28',
+    version: '29',
     ytdlp: Boolean(ytdlpVersion),
     ytdlpVersion,
     ffmpeg: Boolean(ffmpegVersion),
