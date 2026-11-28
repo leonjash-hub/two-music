@@ -129,6 +129,9 @@ function ensureEnvCookiesFile() {
 }
 
 function findCookiesSource() {
+  if (String(process.env.DISABLE_YT_COOKIES || '').toLowerCase() === 'true') {
+    return null;
+  }
   const direct = [
     process.env.YT_COOKIES_PATH,
     '/etc/secrets/cookies.txt',
@@ -193,7 +196,7 @@ function startLocalPotServer() {
   });
 }
 
-// Rotación opcional de proxies (solo si el usuario agrega proxies residenciales en YT_PROXIES)
+// Rotación opcional de proxies (solo si el usuario agrega proxies en YT_PROXIES o YT_PROXY)
 let proxyCursor = 0;
 
 function getProxyList() {
@@ -223,7 +226,7 @@ function maskProxy(proxyUrl) {
   }
 }
 
-function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerClient = '', proxyUrl = '' } = {}) {
+function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerClient = '', proxyUrl = '' } = {}) {
   const args = [
     '--no-playlist',
     '--force-ipv4',
@@ -260,48 +263,39 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
   return args;
 }
 
-// Prioridad gratuita (V43): 1) Cookies + PO Token local -> 2) PO Token sin cookies -> 3) Proxies opcionales
+// Prioridad: 1) PO Token sin cookies (mweb / tv_embedded) -> 2) Cookies + PO Token si existen -> 3) Proxies opcionales
 async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
   const outTemplate = path.join(jobDir, 'track.%(ext)s');
   const hasCookies = Boolean(findCookiesSource());
   const proxies = getRotatedProxies();
-  const strategies = [];
-
-  if (hasCookies) {
-    strategies.push(
-      {
-        label: 'direct-cookies-potoken-web',
-        useCookies: true,
-        proxyUrl: '',
-        playerClient: 'web,mweb,tv_embedded',
-        formatSelector: 'bestaudio/best'
-      },
-      {
-        label: 'direct-cookies-potoken-default',
-        useCookies: true,
-        proxyUrl: '',
-        playerClient: '',
-        formatSelector: 'ba/b/best'
-      }
-    );
-  }
-
-  strategies.push(
+  const strategies = [
     {
       label: 'direct-potoken-no-cookies-mweb',
       useCookies: false,
       proxyUrl: '',
-      playerClient: 'mweb,web,tv_embedded,android_vr',
+      playerClient: 'mweb',
       formatSelector: 'ba/b/best'
     },
     {
-      label: 'direct-potoken-no-cookies-ios',
+      label: 'direct-potoken-no-cookies-tv',
       useCookies: false,
       proxyUrl: '',
-      playerClient: 'ios,mweb,tv',
+      playerClient: 'tv_embedded',
       formatSelector: 'ba/b/best'
     }
-  );
+  ];
+
+  if (hasCookies) {
+    strategies.push(
+      {
+        label: 'direct-cookies-potoken-mweb',
+        useCookies: true,
+        proxyUrl: '',
+        playerClient: 'mweb,tv_embedded',
+        formatSelector: 'bestaudio/best'
+      }
+    );
+  }
 
   for (let i = 0; i < proxies.length; i++) {
     const p = proxies[i];
@@ -309,7 +303,7 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
       label: `proxy-${i + 1}-potoken (${maskProxy(p)})`,
       useCookies: false,
       proxyUrl: p,
-      playerClient: 'mweb,android_vr,tv_embedded',
+      playerClient: 'mweb,tv_embedded',
       formatSelector: 'ba/b/best'
     });
   }
@@ -374,8 +368,9 @@ app.get('/api/info', async (req, res) => {
     await fsp.mkdir(tmpDir, { recursive: true });
     const hasCookies = Boolean(findCookiesSource());
     const infoAttempts = [
-      ...(hasCookies ? [{ useCookies: true, playerClient: 'web,mweb,tv_embedded' }] : []),
-      { useCookies: false, playerClient: 'mweb,web,android_vr' }
+      { useCookies: false, playerClient: 'mweb' },
+      { useCookies: false, playerClient: 'tv_embedded' },
+      ...(hasCookies ? [{ useCookies: true, playerClient: 'mweb,tv_embedded' }] : [])
     ];
 
     let stdout = '';
@@ -432,7 +427,7 @@ app.get('/api/search', async (req, res) => {
   try {
     await fsp.mkdir(tmpDir, { recursive: true });
     const { stdout } = await runYtDlp([
-      ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir }),
+      ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir, playerClient: 'mweb' }),
       '--flat-playlist',
       '--dump-single-json',
       '--skip-download',
