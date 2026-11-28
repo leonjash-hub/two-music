@@ -42,12 +42,19 @@ app.use(cors({
   exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Track-Title', 'X-Track-Author']
 }));
 
-function getBinaryVersion(cmd) {
+function getBinaryVersion(cmd, flag = '--version') {
   try {
-    return execFileSync(cmd, ['--version'], { encoding: 'utf8', timeout: 4000 }).trim();
+    return execFileSync(cmd, [flag], { encoding: 'utf8', timeout: 4000 }).split('\n')[0].trim();
   } catch {
     return null;
   }
+}
+
+function getProxyPool() {
+  return (process.env.YT_PROXY || '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
 }
 
 function extractVideoId(raw) {
@@ -75,11 +82,6 @@ function extractVideoId(raw) {
   return null;
 }
 
-function validateYouTubeUrl(raw) {
-  const id = extractVideoId(raw);
-  return id ? `https://www.youtube.com/watch?v=${id}` : null;
-}
-
 function runYtDlp(args, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -101,6 +103,7 @@ function runYtDlp(args, timeoutMs = 45000) {
       clearTimeout(timer);
       if (timedOut) return reject(new Error('Tiempo de espera agotado al procesar el video.'));
       if (code !== 0) {
+        console.error('[yt-dlp stderr]\n' + stderr.trim());
         const cleanErr = stderr
           .split('\n')
           .filter((l) => l.includes('ERROR:'))
@@ -122,9 +125,7 @@ function runFfmpegConvert(inputUrlOrPath, outPath, { isM4a, bitrate }) {
       outPath
     ];
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
     const timer = setTimeout(() => proc.kill('SIGKILL'), 180000);
-    proc.stderr.on('data', (c) => { stderr += c.toString(); });
     proc.on('close', (code) => {
       clearTimeout(timer);
       if (code !== 0) return reject(new Error('Error al convertir audio con ffmpeg.'));
@@ -139,16 +140,17 @@ function findCookiesSource() {
   ) || null;
 }
 
-function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerClient = '' } = {}) {
+function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerClient = '', proxyUrl = '' } = {}) {
   const args = [
     '--no-playlist',
     '--no-check-certificates',
+    '--socket-timeout', '15',
     '--js-runtimes', `node:${process.execPath}`,
     '--remote-components', 'ejs:github'
   ];
 
-  if (process.env.YT_PROXY) {
-    args.push('--proxy', process.env.YT_PROXY.trim());
+  if (proxyUrl) {
+    args.push('--proxy', proxyUrl);
   }
 
   if (playerClient) {
@@ -170,19 +172,16 @@ function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerC
   return args;
 }
 
-// Respaldo 1: Instancias Piped / Invidious cuando la IP de Render está bloqueada por YouTube
 async function fetchFromPipedOrInvidious(videoId) {
   const pipedInstances = [
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.adminforge.de',
-    'https://api.piped.private.coffee',
-    'https://pipedapi.nosebs.ru'
+    'https://api.piped.private.coffee'
   ];
-
   for (const base of pipedInstances) {
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 9000);
+      const t = setTimeout(() => ctrl.abort(), 7000);
       const r = await fetch(`${base}/streams/${videoId}`, {
         signal: ctrl.signal,
         headers: { 'User-Agent': 'Mozilla/5.0' }
@@ -199,9 +198,7 @@ async function fetchFromPipedOrInvidious(videoId) {
           audioUrl: sorted[0].url
         };
       }
-    } catch {
-      // Probar siguiente instancia
-    }
+    } catch {}
   }
 
   const invidiousInstances = [
@@ -209,11 +206,10 @@ async function fetchFromPipedOrInvidious(videoId) {
     'https://invidious.nerdvpn.de',
     'https://yewtu.be'
   ];
-
   for (const base of invidiousInstances) {
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 9000);
+      const t = setTimeout(() => ctrl.abort(), 7000);
       const r = await fetch(`${base}/api/v1/videos/${videoId}`, {
         signal: ctrl.signal,
         headers: { 'User-Agent': 'Mozilla/5.0' }
@@ -231,80 +227,29 @@ async function fetchFromPipedOrInvidious(videoId) {
           audioUrl: audios[0].url
         };
       }
-    } catch {
-      // Probar siguiente instancia
-    }
-  }
-
-  return null;
-}
-
-// Respaldo 2: API Cobalt compatible
-async function fetchFromCobalt(cleanUrl, { isM4a, bitrate }) {
-  const cobaltInstances = [
-    process.env.COBALT_API_URL,
-    'https://api.cobalt.tools'
-  ].filter(Boolean);
-
-  for (const base of cobaltInstances) {
-    try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 12000);
-      const r = await fetch(base.endsWith('/') ? base : `${base}/`, {
-        method: 'POST',
-        signal: ctrl.signal,
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          url: cleanUrl,
-          downloadMode: 'audio',
-          audioFormat: isM4a ? 'm4a' : 'mp3',
-          audioBitrate: isM4a ? '128' : (bitrate === '320K' ? '320' : '192')
-        })
-      });
-      clearTimeout(t);
-      if (!r.ok) continue;
-      const data = await r.json();
-      if (data && data.url) return data.url;
-    } catch {
-      // Probar siguiente
-    }
+    } catch {}
   }
   return null;
 }
 
 async function fetchInfoWithFallback(cleanUrl, videoId, tmpDir) {
-  // 1. Intentar metadatos ligeros vía oEmbed de YouTube (nunca bloquea IP) + Piped para duración
   const piped = await fetchFromPipedOrInvidious(videoId);
   if (piped) {
-    return {
-      id: videoId,
-      title: piped.title,
-      author: piped.author,
-      duration: piped.duration
-    };
+    return { id: videoId, title: piped.title, author: piped.author, duration: piped.duration };
   }
 
-  // 2. Intentar yt-dlp
-  const strategies = [
-    { label: 'info-vr', useCookies: false, playerClient: 'android_vr,ios' },
-    { label: 'info-web', useCookies: Boolean(findCookiesSource()), playerClient: 'web,mweb' }
-  ];
-  for (const strat of strategies) {
+  const proxies = getProxyPool();
+  const proxyCandidates = proxies.length > 0 ? proxies : [''];
+
+  for (const proxyUrl of proxyCandidates) {
     try {
       const { stdout } = await runYtDlp([
-        ...getBaseYtDlpArgs({
-          useCookies: strat.useCookies,
-          cookieDir: tmpDir,
-          playerClient: strat.playerClient
-        }),
+        ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir, playerClient: 'android_vr,ios', proxyUrl }),
         '--dump-single-json',
         '--skip-download',
         '--ignore-no-formats-error',
         cleanUrl
-      ], 30000);
+      ], 25000);
       const data = JSON.parse(stdout);
       if (data && (data.title || data.id)) {
         return {
@@ -314,22 +259,14 @@ async function fetchInfoWithFallback(cleanUrl, videoId, tmpDir) {
           duration: Number(data.duration || 0)
         };
       }
-    } catch {
-      // Continuar
-    }
+    } catch {}
   }
 
-  // 3. Fallback oEmbed oficial de YouTube para título y autor
   try {
     const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(cleanUrl)}&format=json`);
     if (oe.ok) {
       const d = await oe.json();
-      return {
-        id: videoId,
-        title: d.title || 'Audio de YouTube',
-        author: d.author_name || 'YouTube',
-        duration: 0
-      };
+      return { id: videoId, title: d.title || 'Audio de YouTube', author: d.author_name || 'YouTube', duration: 0 };
     }
   } catch {}
 
@@ -339,22 +276,44 @@ async function fetchInfoWithFallback(cleanUrl, videoId, tmpDir) {
 async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jobDir }) {
   const outPath = path.join(jobDir, `track.${ext}`);
   const outTemplate = path.join(jobDir, 'track.%(ext)s');
+  const proxies = getProxyPool();
   const hasCookies = Boolean(findCookiesSource());
 
-  // 1. Si hay proxy configurado o IP limpia, intentar yt-dlp primero
-  const strategies = [
-    { label: 'vr-ios', useCookies: false, playerClient: 'android_vr,ios' },
-    ...(hasCookies ? [{ label: 'web-cookies', useCookies: true, playerClient: 'web,mweb' }] : [])
-  ];
+  // Construye intentos rotando por cada proxy configurado
+  const attempts = [];
+  if (proxies.length > 0) {
+    proxies.forEach((proxyUrl, idx) => {
+      attempts.push({
+        label: `proxy#${idx + 1}-vr`,
+        useCookies: false,
+        playerClient: 'android_vr,ios,mweb',
+        proxyUrl
+      });
+    });
+    if (hasCookies) {
+      attempts.push({
+        label: 'proxy#1-cookies',
+        useCookies: true,
+        playerClient: 'web,mweb',
+        proxyUrl: proxies[0]
+      });
+    }
+  } else {
+    attempts.push({ label: 'direct-vr', useCookies: false, playerClient: 'android_vr,ios', proxyUrl: '' });
+    if (hasCookies) {
+      attempts.push({ label: 'direct-cookies', useCookies: true, playerClient: 'web,mweb', proxyUrl: '' });
+    }
+  }
 
   const errors = [];
-  for (const strat of strategies) {
+  for (const attempt of attempts) {
     try {
       await runYtDlp([
         ...getBaseYtDlpArgs({
-          useCookies: strat.useCookies,
+          useCookies: attempt.useCookies,
           cookieDir: jobDir,
-          playerClient: strat.playerClient
+          playerClient: attempt.playerClient,
+          proxyUrl: attempt.proxyUrl
         }),
         '-f', 'bestaudio/best',
         '-x',
@@ -363,10 +322,11 @@ async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jo
         '--max-filesize', '150M',
         '-o', outTemplate,
         cleanUrl
-      ], 120000);
+      ], 90000);
       return;
     } catch (err) {
-      errors.push(`[${strat.label}] ${err.message}`);
+      errors.push(`[${attempt.label}] ${err.message}`);
+      console.warn(`[download attempt "${attempt.label}" failed]:`, err.message);
       const partialFiles = await fsp.readdir(jobDir).catch(() => []);
       for (const f of partialFiles) {
         if (f.startsWith('track.')) await fsp.rm(path.join(jobDir, f), { force: true }).catch(() => {});
@@ -374,35 +334,30 @@ async function downloadWithFallback({ cleanUrl, videoId, ext, isM4a, bitrate, jo
     }
   }
 
-  // 2. Respaldo Piped / Invidious + conversión local con ffmpeg
+  // Respaldo Piped / Invidious si todos los proxies fallan
   const piped = await fetchFromPipedOrInvidious(videoId);
   if (piped && piped.audioUrl) {
     await runFfmpegConvert(piped.audioUrl, outPath, { isM4a, bitrate });
     return;
   }
 
-  // 3. Respaldo Cobalt
-  const cobaltUrl = await fetchFromCobalt(cleanUrl, { isM4a, bitrate });
-  if (cobaltUrl) {
-    await runFfmpegConvert(cobaltUrl, outPath, { isM4a, bitrate });
-    return;
-  }
-
-  throw new Error(
-    'YouTube bloqueó la IP del servidor de Render y los espejos públicos están saturados. Configura la variable YT_PROXY en Render o intenta de nuevo en unos minutos.'
-  );
+  // Mostrar el error real del primer intento para diagnóstico claro
+  throw new Error(errors[0] || 'No se pudo descargar el audio.');
 }
 
 app.get('/api/health', (_req, res) => {
-  const ytdlpVersion = getBinaryVersion('yt-dlp');
+  const ytdlpVersion = getBinaryVersion('yt-dlp', '--version');
+  const ffmpegVersion = getBinaryVersion('ffmpeg', '-version');
+  const proxies = getProxyPool();
   res.json({
     ok: true,
-    version: '27',
+    version: '28',
     ytdlp: Boolean(ytdlpVersion),
     ytdlpVersion,
-    ffmpeg: Boolean(getBinaryVersion('ffmpeg')),
+    ffmpeg: Boolean(ffmpegVersion),
     cookiesConfigured: Boolean(findCookiesSource()),
-    proxyConfigured: Boolean(process.env.YT_PROXY),
+    proxyConfigured: proxies.length > 0,
+    proxyCount: proxies.length,
     activeDownloads
   });
 });
