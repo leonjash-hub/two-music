@@ -109,13 +109,91 @@ function runYtDlp(args, timeoutMs = 45000) {
   });
 }
 
-function findCookiesSource() {
-  return [process.env.YT_COOKIES_PATH, '/etc/secrets/cookies.txt'].find(
-    (p) => p && fs.existsSync(p)
-  ) || null;
+// ================= COOKIES (/etc/secrets/cookies.txt o YT_COOKIES_B64) + PO TOKEN SERVER (V43) =================
+const ENV_COOKIES_TMP_PATH = path.join(os.tmpdir(), 'twomusic-env-cookies.txt');
+
+function ensureEnvCookiesFile() {
+  const b64 = String(process.env.YT_COOKIES_B64 || '').trim();
+  if (!b64) return null;
+  try {
+    const decoded = Buffer.from(b64, 'base64').toString('utf8');
+    if (!decoded.trim()) return null;
+    if (!fs.existsSync(ENV_COOKIES_TMP_PATH)) {
+      fs.writeFileSync(ENV_COOKIES_TMP_PATH, decoded, { mode: 0o600 });
+    }
+    return ENV_COOKIES_TMP_PATH;
+  } catch (err) {
+    console.warn('[cookies b64 decode error]', err.message);
+    return null;
+  }
 }
 
-// ================= ROTACIÓN DE PROXIES (YT_PROXIES) + PO TOKEN (V42) =================
+function findCookiesSource() {
+  const direct = [
+    process.env.YT_COOKIES_PATH,
+    '/etc/secrets/cookies.txt',
+    path.resolve(__dirname, 'cookies.txt')
+  ].find((p) => p && fs.existsSync(p));
+  if (direct) return direct;
+  return ensureEnvCookiesFile();
+}
+
+// Servidor local gratuito de PO Token (bgutil-ytdlp-pot-provider)
+const POT_SERVER_SCRIPT = process.env.POT_SERVER_SCRIPT || '/opt/bgutil-pot/server/build/main.js';
+const POT_SERVER_PORT = Number(process.env.POT_SERVER_PORT) || 4416;
+let potServerProc = null;
+let potServerRunning = false;
+
+function getEffectivePotServerUrl() {
+  const external = String(process.env.POT_SERVER_URL || '').trim();
+  if (external) return external.replace(/\/+$/, '');
+  if (potServerRunning || fs.existsSync(POT_SERVER_SCRIPT)) {
+    return `http://127.0.0.1:${POT_SERVER_PORT}`;
+  }
+  return '';
+}
+
+function startLocalPotServer() {
+  if (String(process.env.POT_SERVER_URL || '').trim()) {
+    console.log('[PO Token] Usando servidor externo:', process.env.POT_SERVER_URL);
+    return;
+  }
+  if (!fs.existsSync(POT_SERVER_SCRIPT)) {
+    console.warn('[PO Token] Script local no encontrado en:', POT_SERVER_SCRIPT);
+    return;
+  }
+  if (potServerProc) return;
+
+  console.log(`[PO Token] Iniciando servidor local bgutil en 127.0.0.1:${POT_SERVER_PORT}...`);
+  const proc = spawn(process.execPath, [POT_SERVER_SCRIPT, '--host', '127.0.0.1', '--port', String(POT_SERVER_PORT)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: process.env
+  });
+  potServerProc = proc;
+  potServerRunning = true;
+
+  proc.stdout.on('data', (d) => {
+    const line = d.toString().trim();
+    if (line) console.log('[PO Token]', line);
+  });
+  proc.stderr.on('data', (d) => {
+    const line = d.toString().trim();
+    if (line) console.warn('[PO Token stderr]', line);
+  });
+  proc.on('exit', (code, signal) => {
+    potServerProc = null;
+    potServerRunning = false;
+    console.warn(`[PO Token] Proceso detenido (code=${code}, signal=${signal}). Reiniciando en 3s...`);
+    setTimeout(startLocalPotServer, 3000);
+  });
+  proc.on('error', (err) => {
+    potServerProc = null;
+    potServerRunning = false;
+    console.error('[PO Token] Error al iniciar:', err.message);
+  });
+}
+
+// Rotación opcional de proxies (solo si el usuario agrega proxies residenciales en YT_PROXIES)
 let proxyCursor = 0;
 
 function getProxyList() {
@@ -162,7 +240,7 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
     args.push('--extractor-args', `youtube:player_client=${playerClient}`);
   }
 
-  const potServerUrl = String(process.env.POT_SERVER_URL || '').trim();
+  const potServerUrl = getEffectivePotServerUrl();
   if (potServerUrl) {
     args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${potServerUrl}`);
   }
@@ -182,50 +260,27 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
   return args;
 }
 
-// Reintenta rotando proxies y clientes alternativos (evita mezclar cookies con múltiples proxies)
+// Prioridad gratuita (V43): 1) Cookies + PO Token local -> 2) PO Token sin cookies -> 3) Proxies opcionales
 async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
   const outTemplate = path.join(jobDir, 'track.%(ext)s');
   const hasCookies = Boolean(findCookiesSource());
   const proxies = getRotatedProxies();
   const strategies = [];
 
-  if (proxies.length > 0) {
-    // 1) Rotar proxies SIN cookies + clientes compatibles con PO Token
-    for (let i = 0; i < proxies.length; i++) {
-      const p = proxies[i];
-      strategies.push({
-        label: `proxy-${i + 1}-android-vr (${maskProxy(p)})`,
-        useCookies: false,
-        proxyUrl: p,
-        playerClient: 'android_vr,tv_embedded,web',
-        formatSelector: 'ba/b/best'
-      });
-    }
-    // 2) Segundo intento en el primer proxy con cliente iOS/mweb
-    strategies.push({
-      label: `proxy-1-ios-mweb (${maskProxy(proxies[0])})`,
-      useCookies: false,
-      proxyUrl: proxies[0],
-      playerClient: 'ios,mweb,tv',
-      formatSelector: 'ba/b/best'
-    });
-  }
-
-  // 3) Respaldo directo (con cookies si existen, o sin cookies con PO Token)
   if (hasCookies) {
     strategies.push(
       {
-        label: 'direct-default-with-cookies',
+        label: 'direct-cookies-potoken-web',
         useCookies: true,
         proxyUrl: '',
-        playerClient: '',
+        playerClient: 'web,mweb,tv_embedded',
         formatSelector: 'bestaudio/best'
       },
       {
-        label: 'direct-tv-web-with-cookies',
+        label: 'direct-cookies-potoken-default',
         useCookies: true,
         proxyUrl: '',
-        playerClient: 'tv_embedded,tv,web_safari,web',
+        playerClient: '',
         formatSelector: 'ba/b/best'
       }
     );
@@ -233,20 +288,31 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
 
   strategies.push(
     {
-      label: 'direct-no-cookies-android-vr',
+      label: 'direct-potoken-no-cookies-mweb',
       useCookies: false,
       proxyUrl: '',
-      playerClient: 'android_vr,tv_embedded',
+      playerClient: 'mweb,web,tv_embedded,android_vr',
       formatSelector: 'ba/b/best'
     },
     {
-      label: 'direct-no-cookies-ios-mweb',
+      label: 'direct-potoken-no-cookies-ios',
       useCookies: false,
       proxyUrl: '',
       playerClient: 'ios,mweb,tv',
       formatSelector: 'ba/b/best'
     }
   );
+
+  for (let i = 0; i < proxies.length; i++) {
+    const p = proxies[i];
+    strategies.push({
+      label: `proxy-${i + 1}-potoken (${maskProxy(p)})`,
+      useCookies: false,
+      proxyUrl: p,
+      playerClient: 'mweb,android_vr,tv_embedded',
+      formatSelector: 'ba/b/best'
+    });
+  }
 
   let lastErr;
   for (const strat of strategies) {
@@ -287,12 +353,13 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    version: '42',
+    version: '43',
     ytdlp: hasBinary('yt-dlp'),
     ffmpeg: hasBinary('ffmpeg'),
     cookiesConfigured: Boolean(findCookiesSource()),
+    potServerRunning,
+    potServerUrl: getEffectivePotServerUrl() || null,
     proxiesConfigured: getProxyList().length,
-    potServerConfigured: Boolean(process.env.POT_SERVER_URL),
     activeDownloads
   });
 });
@@ -305,14 +372,36 @@ app.get('/api/info', async (req, res) => {
   const tmpDir = path.join(os.tmpdir(), 'twomusic-info-' + crypto.randomBytes(6).toString('hex'));
   try {
     await fsp.mkdir(tmpDir, { recursive: true });
-    const infoProxies = getRotatedProxies();
-    const infoProxy = infoProxies[0] || '';
-    const { stdout } = await runYtDlp([
-      ...getBaseYtDlpArgs({ useCookies: !infoProxy, cookieDir: tmpDir, proxyUrl: infoProxy }),
-      '--dump-single-json',
-      '--skip-download',
-      cleanUrl
-    ], 45000);
+    const hasCookies = Boolean(findCookiesSource());
+    const infoAttempts = [
+      ...(hasCookies ? [{ useCookies: true, playerClient: 'web,mweb,tv_embedded' }] : []),
+      { useCookies: false, playerClient: 'mweb,web,android_vr' }
+    ];
+
+    let stdout = '';
+    let lastErr = null;
+    for (const att of infoAttempts) {
+      try {
+        const result = await runYtDlp([
+          ...getBaseYtDlpArgs({
+            useCookies: att.useCookies,
+            cookieDir: tmpDir,
+            playerClient: att.playerClient,
+            proxyUrl: ''
+          }),
+          '--dump-single-json',
+          '--skip-download',
+          cleanUrl
+        ], 45000);
+        stdout = result.stdout;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr;
+
     const data = JSON.parse(stdout);
     const duration = Number(data.duration || 0);
     if (duration > MAX_DURATION_SECONDS) {
@@ -333,7 +422,6 @@ app.get('/api/info', async (req, res) => {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
-
 
 app.get('/api/search', async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 120);
@@ -461,6 +549,8 @@ if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
   }));
 }
 
+startLocalPotServer();
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Two Music YouTube Backend escuchando en http://0.0.0.0:${PORT}`);
+  console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
 });
