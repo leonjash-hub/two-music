@@ -10,11 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY backend/package*.json ./backend/
-RUN cd backend && npm install --omit=dev
+COPY package*.json ./
+RUN npm install --omit=dev
 COPY . .
 
 ENV PORT=3001
 EXPOSE 3001
-WORKDIR /app/backend
 CMD ["npm", "start"]
