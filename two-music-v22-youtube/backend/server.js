@@ -15,7 +15,6 @@ const MAX_DURATION_SECONDS = Number(process.env.MAX_DURATION_SECONDS) || 7200; /
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 3;
 let activeDownloads = 0;
 
-// CORS compatible con Cloudflare Pages (*.pages.dev), dominio personalizado o uso directo
 const configuredOrigins = (process.env.ALLOWED_ORIGIN || '')
   .split(',')
   .map((x) => x.trim())
@@ -43,12 +42,11 @@ app.use(cors({
   exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Track-Title', 'X-Track-Author']
 }));
 
-function hasBinary(cmd) {
+function getBinaryVersion(cmd) {
   try {
-    execFileSync(cmd, ['--version'], { stdio: 'ignore', timeout: 4000 });
-    return true;
+    return execFileSync(cmd, ['--version'], { encoding: 'utf8', timeout: 4000 }).trim();
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -101,8 +99,11 @@ function runYtDlp(args, timeoutMs = 45000) {
       if (timedOut) return reject(new Error('Tiempo de espera agotado al procesar el video.'));
       if (code !== 0) {
         console.error('[yt-dlp stderr]\n' + stderr.trim());
-        const cleanErr = stderr.split('\n').filter(Boolean).slice(-2).join(' ').trim();
-        return reject(new Error(cleanErr || `yt-dlp finalizó con código ${code}`));
+        const cleanErr = stderr
+          .split('\n')
+          .filter((l) => l.includes('ERROR:'))
+          .slice(-1)[0] || stderr.split('\n').filter(Boolean).slice(-2).join(' ');
+        return reject(new Error(cleanErr.trim() || `yt-dlp finalizó con código ${code}`));
       }
       resolve({ stdout, stderr });
     });
@@ -115,9 +116,10 @@ function findCookiesSource() {
   ) || null;
 }
 
-function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerClient = '' } = {}) {
+function getBaseYtDlpArgs({ useCookies = false, cookieDir = os.tmpdir(), playerClient = '' } = {}) {
   const args = [
     '--no-playlist',
+    '--no-check-certificates',
     '--js-runtimes', `node:${process.execPath}`,
     '--remote-components', 'ejs:github'
   ];
@@ -126,6 +128,7 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
     args.push('--extractor-args', `youtube:player_client=${playerClient}`);
   }
 
+  // Solo pasar cookies a clientes web compatibles para evitar invalidación inmediata
   if (useCookies) {
     const sourceCookies = findCookiesSource();
     if (sourceCookies) {
@@ -144,12 +147,12 @@ function getBaseYtDlpArgs({ useCookies = true, cookieDir = os.tmpdir(), playerCl
 async function fetchInfoWithFallback(cleanUrl, tmpDir) {
   const hasCookies = Boolean(findCookiesSource());
   const strategies = [
-    { label: 'info-tv-safari', useCookies: hasCookies, playerClient: 'tv,web_safari,mweb' },
-    { label: 'info-vr-no-cookies', useCookies: false, playerClient: 'android_vr,tv,web_safari' },
-    { label: 'info-default', useCookies: hasCookies, playerClient: '' }
+    { label: 'info-vr-no-cookies', useCookies: false, playerClient: 'android_vr,ios,tv_embedded' },
+    { label: 'info-mweb-no-cookies', useCookies: false, playerClient: 'mweb,web_safari' },
+    ...(hasCookies ? [{ label: 'info-web-cookies', useCookies: true, playerClient: 'web,mweb' }] : [])
   ];
 
-  let lastErr;
+  const errors = [];
   for (const strat of strategies) {
     try {
       const { stdout } = await runYtDlp([
@@ -166,11 +169,11 @@ async function fetchInfoWithFallback(cleanUrl, tmpDir) {
       const data = JSON.parse(stdout);
       if (data && (data.title || data.id)) return data;
     } catch (err) {
-      lastErr = err;
+      errors.push(`[${strat.label}] ${err.message}`);
       console.warn(`[info strategy "${strat.label}" failed]:`, err.message);
     }
   }
-  throw lastErr || new Error('No se pudo obtener la información del video.');
+  throw new Error(errors.join(' | ') || 'No se pudo obtener la información del video.');
 }
 
 async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
@@ -179,23 +182,23 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
 
   const strategies = [
     {
-      label: 'tv-safari-cookies',
-      useCookies: hasCookies,
-      playerClient: 'tv,web_safari,mweb',
-      formatSelector: 'bestaudio/best'
-    },
-    {
-      label: 'ios-vr-no-cookies',
+      label: 'vr-ios-no-cookies',
       useCookies: false,
-      playerClient: 'ios,android_vr,tv',
+      playerClient: 'android_vr,ios,tv_embedded',
       formatSelector: 'bestaudio/best'
     },
     {
-      label: 'default-ejs-cookies',
-      useCookies: hasCookies,
-      playerClient: '',
-      formatSelector: ''
-    }
+      label: 'mweb-safari-no-cookies',
+      useCookies: false,
+      playerClient: 'mweb,web_safari',
+      formatSelector: 'bestaudio/best'
+    },
+    ...(hasCookies ? [{
+      label: 'web-cookies',
+      useCookies: true,
+      playerClient: 'web,mweb',
+      formatSelector: 'bestaudio/best'
+    }] : [])
   ];
 
   const errors = [];
@@ -207,7 +210,7 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
           cookieDir: jobDir,
           playerClient: strat.playerClient
         }),
-        ...(strat.formatSelector ? ['-f', strat.formatSelector] : []),
+        '-f', strat.formatSelector,
         '-x',
         '--audio-format', ext,
         '--audio-quality', isM4a ? '0' : bitrate,
@@ -229,15 +232,17 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
       }
     }
   }
-  throw new Error(errors[0] || 'No se pudo descargar ningún formato de audio.');
+  throw new Error(errors.join(' | ') || 'No se pudo descargar ningún formato de audio.');
 }
 
 app.get('/api/health', (_req, res) => {
+  const ytdlpVersion = getBinaryVersion('yt-dlp');
   res.json({
     ok: true,
-    version: '25',
-    ytdlp: hasBinary('yt-dlp'),
-    ffmpeg: hasBinary('ffmpeg'),
+    version: '26',
+    ytdlp: Boolean(ytdlpVersion),
+    ytdlpVersion,
+    ffmpeg: Boolean(getBinaryVersion('ffmpeg')),
     cookiesConfigured: Boolean(findCookiesSource()),
     activeDownloads
   });
@@ -352,7 +357,6 @@ app.get('/api/download', async (req, res) => {
   }
 });
 
-// Sirve la app web Two Music si se despliega en el mismo servidor
 const frontendDir = path.resolve(__dirname, '..');
 if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
   app.use(express.static(frontendDir, {
