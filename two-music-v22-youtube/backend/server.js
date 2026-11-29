@@ -535,17 +535,131 @@ app.get('/api/download', async (req, res) => {
   }
 });
 
-// Sirve la app web Two Music si se despliega en el mismo servidor
-const frontendDir = path.resolve(__dirname, '..');
-if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
-  app.use(express.static(frontendDir, {
-    index: 'index.html',
-    extensions: ['html']
-  }));
+// ================= STREAMING DIRECTO AL ESTILO XLAV-PLAYER (/api/yt-stream/:videoId) =================
+const ytStreamUrlCache = new Map(); // Caché temporal de URLs directas (15 min)
+
+async function resolveDirectAudioStream(videoId, tmpDir) {
+  const cached = ytStreamUrlCache.get(videoId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
+
+  const cleanUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const hasCookies = Boolean(findCookiesSource());
+  const proxies = getRotatedProxies();
+
+  const strategies = [
+    { useCookies: false, proxyUrl: '', playerClient: 'mweb' },
+    { useCookies: false, proxyUrl: '', playerClient: 'tv_embedded' },
+    ...(hasCookies ? [{ useCookies: true, proxyUrl: '', playerClient: 'mweb,tv_embedded' }] : []),
+    ...proxies.map((p) => ({ useCookies: false, proxyUrl: p, playerClient: 'mweb,tv_embedded' }))
+  ];
+
+  let lastErr;
+  for (const strat of strategies) {
+    try {
+      const args = [
+        ...getBaseYtDlpArgs({
+          useCookies: strat.useCookies,
+          cookieDir: tmpDir,
+          playerClient: strat.playerClient,
+          proxyUrl: strat.proxyUrl
+        }),
+        '-f', 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best',
+        '-g',
+        cleanUrl
+      ];
+
+      const { stdout } = await runYtDlp(args, 30000);
+      const directUrl = stdout.trim().split('\n').map((l) => l.trim()).find((l) => l.startsWith('http'));
+      if (!directUrl) throw new Error('No se obtuvo URL directa de audio');
+
+      const mimeType = directUrl.includes('mime=audio%2Fwebm') || directUrl.includes('mime=audio/webm')
+        ? 'audio/webm'
+        : 'audio/mp4';
+
+      const entry = {
+        directUrl,
+        mimeType,
+        expiresAt: Date.now() + 15 * 60 * 1000
+      };
+      ytStreamUrlCache.set(videoId, entry);
+      return entry;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('No se pudo resolver el stream de audio.');
 }
 
-startLocalPotServer();
+app.get('/api/yt-stream/:videoId', async (req, res) => {
+  const videoId = String(req.params.videoId || '').trim();
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) {
+    return res.status(400).json({ ok: false, error: 'ID de video inválido.' });
+  }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
+  const tmpDir = path.join(os.tmpdir(), 'twomusic-stream-' + crypto.randomBytes(6).toString('hex'));
+  try {
+    await fsp.mkdir(tmpDir, { recursive: true });
+    let resolved = await resolveDirectAudioStream(videoId, tmpDir);
+
+    const upstreamHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': '*/*',
+      'Referer': 'https://www.youtube.com/'
+    };
+    if (req.headers.range) {
+      upstreamHeaders['Range'] = req.headers.range;
+    }
+
+    let upstream = await fetch(resolved.directUrl, { headers: upstreamHeaders });
+
+    // Si la URL cacheada expiró o YouTube devolvió 403, reintentar limpiando caché
+    if ((upstream.status === 403 || upstream.status === 410) && ytStreamUrlCache.has(videoId)) {
+      ytStreamUrlCache.delete(videoId);
+      resolved = await resolveDirectAudioStream(videoId, tmpDir);
+      upstream = await fetch(resolved.directUrl, { headers: upstreamHeaders });
+    }
+
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(502).json({ ok: false, error: `Upstream respondió ${upstream.status}` });
+    }
+
+    res.status(upstream.status);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Content-Type', upstream.headers.get('content-type') || resolved.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+
+    if (!upstream.body) {
+      return res.status(502).end();
+    }
+
+    const { Readable } = require('stream');
+    const nodeStream = Readable.fromWeb(upstream.body);
+
+    req.on('close', () => {
+      nodeStream.destroy();
+    });
+
+    nodeStream.on('error', (err) => {
+      console.error('[yt-stream pipe error]', err.message);
+      if (!res.headersSent) res.status(500).end();
+    });
+
+    nodeStream.pipe(res);
+  } catch (err) {
+    console.error('[yt-stream error]', err.message);
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: 'Error iniciando stream: ' + err.message });
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 });
