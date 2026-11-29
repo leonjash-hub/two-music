@@ -663,3 +663,17 @@ app.get('/api/yt-stream/:videoId', async (req, res) => {
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+// Sirve la app web Two Music si se despliega en el mismo servidor
+const frontendDir = path.resolve(__dirname, '..');
+if (fs.existsSync(path.join(frontendDir, 'index.html'))) {
+  app.use(express.static(frontendDir, {
+    index: 'index.html',
+    extensions: ['html']
+  }));
+}
+
+startLocalPotServer();
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
+});
