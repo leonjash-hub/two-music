@@ -42,7 +42,7 @@ app.use(cors({
   methods: ['GET', 'OPTIONS'],
   exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type', 'X-Track-Title', 'X-Track-Author']
 }));
-
+app.use(require('./youtube-rankings.routes'));
 function hasBinary(cmd) {
   try {
     execFileSync(cmd, ['--version'], { stdio: 'ignore', timeout: 4000 });
