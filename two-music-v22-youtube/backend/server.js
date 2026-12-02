@@ -52,13 +52,35 @@ app.use(cors({
   ]
 }));
 
-function hasBinary(cmd) {
-  try {
-    execFileSync(cmd, ['--version'], { stdio: 'ignore', timeout: 4000 });
-    return true;
-  } catch {
-    return false;
+function inspectBinary(cmd, args = ['--version']) {
+  const candidates = cmd === 'ffmpeg'
+    ? ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', 'ffmpeg']
+    : [cmd];
+  const attempts = [];
+
+  for (const candidate of candidates) {
+    try {
+      const result = execFileSync(candidate, args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15000
+      });
+      const firstLine = String(result || '').split(/\r?\n/).find((line) => line.trim()) || 'Ejecutable disponible';
+      return { ok: true, path: candidate, version: firstLine.slice(0, 180) };
+    } catch (err) {
+      const detail = [err.stdout, err.stderr].filter(Boolean).join(' ').trim();
+      attempts.push({
+        path: candidate,
+        code: err.code || 'EXEC_FAILED',
+        message: String(detail || err.message || 'No se pudo ejecutar').split('\n')[0].slice(0, 180)
+      });
+    }
   }
+  return { ok: false, attempts };
+}
+
+function hasBinary(cmd) {
+  return inspectBinary(cmd).ok;
 }
 
 function validateYouTubeUrl(raw) {
@@ -360,11 +382,15 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
 }
 
 app.get('/api/health', (_req, res) => {
+  const ffmpegCheck = inspectBinary('ffmpeg', ['-version']);
+  const ytdlpCheck = inspectBinary('yt-dlp');
   res.json({
     ok: true,
-    version: '43',
-    ytdlp: hasBinary('yt-dlp'),
-    ffmpeg: hasBinary('ffmpeg'),
+    version: '44-diagnostic',
+    ytdlp: ytdlpCheck.ok,
+    ffmpeg: ffmpegCheck.ok,
+    ffmpegCheck,
+    ytdlpCheck,
     cookiesConfigured: Boolean(findCookiesSource()),
     potServerRunning,
     potServerUrl: getEffectivePotServerUrl() || null,
@@ -701,5 +727,5 @@ app.post('/api/ytmusic', async (req, res) => {
 app.use(require('./youtube-rankings.routes'));
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
+  console.log(`Two Music YouTube Backend v44-diagnostic escuchando en http://0.0.0.0:${PORT}`);
 });
