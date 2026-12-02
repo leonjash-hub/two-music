@@ -437,6 +437,8 @@ app.get('/api/search', async (req, res) => {
   if (!q) {
     return res.status(400).json({ ok: false, error: 'Ingresa un término de búsqueda.' });
   }
+  const requestedLimit = Number.parseInt(String(req.query.limit || '20'), 10);
+  const searchLimit = Math.min(Math.max(Number.isFinite(requestedLimit) ? requestedLimit : 20, 1), 25);
   const tmpDir = path.join(os.tmpdir(), 'twomusic-search-' + crypto.randomBytes(6).toString('hex'));
   try {
     await fsp.mkdir(tmpDir, { recursive: true });
@@ -445,13 +447,13 @@ app.get('/api/search', async (req, res) => {
       '--flat-playlist',
       '--dump-single-json',
       '--skip-download',
-      `ytsearch8:${q}`
+      `ytsearch${searchLimit}:${q}`
     ], 30000);
     const data = JSON.parse(stdout);
     const entries = Array.isArray(data.entries) ? data.entries : [];
     const results = entries
       .filter((e) => e && e.id)
-      .slice(0, 8)
+      .slice(0, searchLimit)
       .map((e) => ({
         id: e.id,
         title: e.title || 'Audio de YouTube',
@@ -694,6 +696,9 @@ app.post('/api/ytmusic', async (req, res) => {
     return res.status(500).json({ ok: false, error: 'Error consultando YouTube Music.' });
   }
 });
+
+// Rutas de tendencias globales y ranking de Radar.
+app.use(require('./youtube-rankings.routes'));
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
