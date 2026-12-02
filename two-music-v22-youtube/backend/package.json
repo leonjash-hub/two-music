@@ -1,6 +1,6 @@
 {
   "name": "two-music-youtube-backend",
-  "version": "22.0.0",
+  "version": "22.0.1",
   "description": "Backend de descarga de audio de YouTube para Two Music",
   "main": "server.js",
   "scripts": {
