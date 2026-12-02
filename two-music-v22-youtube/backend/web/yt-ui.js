@@ -99,24 +99,30 @@
     return list.map(normalizeItem).filter(Boolean);
   }
 
+  // El catálogo de YouTube Music no entrega una URL de audio reproducible.
+  // El audio se solicita al endpoint de streaming del backend de Render.
+  const STREAM_BACKEND_BASE = 'https://two-music.onrender.com';
+
   async function resolveStreamUrl(track) {
-    const videoId = track.ytVideoId || track.videoId;
+    const videoId = String(track.ytVideoId || track.videoId || '').trim();
+    if (!videoId) throw new Error('La canción no contiene un ID válido de YouTube.');
+
     const cached = streamCache.get(videoId);
     if (cached && Date.now() - cached.ts < STREAM_TTL_MS) {
       return cached.url;
     }
 
-    const api = window.YTMusic;
-    if (!api) throw new Error('window.YTMusic no está disponible.');
-    const fn = api.getStreamUrl || api.getAudioUrl || api.getStream || api.resolveStream;
-    if (typeof fn !== 'function') {
-      if (track.url) return track.url;
-      throw new Error('window.YTMusic no expone método para obtener el stream.');
-    }
+    let url = '';
+    const suppliedUrl = typeof track.url === 'string' ? track.url.trim() : '';
 
-    const res = await fn.call(api, videoId);
-    const url = typeof res === 'string' ? res : res?.url || res?.streamUrl || res?.audioUrl || '';
-    if (!url) throw new Error('No se recibió URL de audio reproducible.');
+    // Las rutas relativas deben apuntar a Render, no al dominio de Cloudflare.
+    if (suppliedUrl.startsWith('https://') || suppliedUrl.startsWith('http://')) {
+      url = suppliedUrl;
+    } else if (suppliedUrl.startsWith('/api/yt-stream/')) {
+      url = new URL(suppliedUrl, STREAM_BACKEND_BASE).href;
+    } else {
+      url = `${STREAM_BACKEND_BASE}/api/yt-stream/${encodeURIComponent(videoId)}`;
+    }
 
     streamCache.set(videoId, { url, ts: Date.now() });
     return url;
