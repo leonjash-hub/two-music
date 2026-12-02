@@ -1,4 +1,4 @@
-const CACHE_NAME = 'two-music-v48-audio-library-fix';
+const CACHE_NAME = 'two-music-v49-audio-backend-config';
 const IMAGE_CACHE_NAME = 'two-music-images-v1';
 
 const NETWORK_TIMEOUT_MS = 3500;

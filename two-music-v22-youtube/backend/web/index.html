@@ -8854,10 +8854,13 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
         ytFallbackIframeActive = false;
 
         // 2. Obtener la URL base de tu servidor en Render (la misma que usa TwoMusicResolver)
+        // Usar exactamente la misma URL configurada para las descargas y la API.
+        // No depender de globals antiguos (RENDER_BASE / RENDER_API_BASE) que pueden
+        // apuntar a un host anterior o no estar definidos.
         const renderBase = (
-          window.TwoMusicResolver?.RENDER_BASE ||
-          window.RENDER_API_BASE ||
-          'https://two-music.onrender.com'
+          typeof getYtBackendBase === 'function'
+            ? getYtBackendBase()
+            : 'https://two-music.onrender.com'
         ).replace(/\/+$/, '');
 
         const streamUrl = `${renderBase}/api/yt-stream/${encodeURIComponent(track.ytVideoId)}`;
@@ -8894,11 +8897,25 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
             const onStreamError = () => {
               audio.removeEventListener('error', onStreamError);
               if (String(currentTrack?.id) !== String(track.id)) return;
-              console.error('[Two Music] Falló el stream de audio nativo:', audio.error || 'Error desconocido');
+              const mediaError = audio.error;
+              const mediaErrorNames = {
+                1: 'reproducción cancelada',
+                2: 'fallo de red o servidor',
+                3: 'audio dañado o formato no compatible',
+                4: 'formato o URL no compatible'
+              };
+              const mediaReason = mediaErrorNames[mediaError?.code] || 'error desconocido';
+              console.error('[Two Music] Falló el stream nativo:', {
+                reason: mediaReason,
+                mediaErrorCode: mediaError?.code || null,
+                source: audio.currentSrc || audio.src,
+                backend: renderBase,
+                videoId: track.ytVideoId
+              });
               ytFallbackIframeActive = false;
               userExplicitlyPaused = true;
               try { audio.pause(); } catch (_) {}
-              updateTrackHeaderUI(track, 'Audio no disponible · reintenta');
+              updateTrackHeaderUI(track, 'Error de audio: ' + mediaReason);
               showNativeVisualStageForYouTube('No se pudo cargar el audio');
               if (typeof setPlayingUI === 'function') setPlayingUI(false);
               if ('mediaSession' in navigator) {
@@ -8910,11 +8927,20 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
             await audio.play();
             return;
           } catch (err) {
-            console.error('[Two Music] No se pudo iniciar el audio nativo:', err);
+            console.error('[Two Music] No se pudo iniciar el audio nativo:', {
+              name: err?.name || 'Error',
+              message: err?.message || String(err),
+              source: audio.currentSrc || audio.src,
+              backend: renderBase,
+              videoId: track.ytVideoId
+            });
             ytFallbackIframeActive = false;
             userExplicitlyPaused = true;
             try { audio.pause(); } catch (_) {}
-            updateTrackHeaderUI(track, 'No se pudo iniciar el audio · reintenta');
+            const reason = err?.name === 'NotAllowedError'
+              ? 'el navegador bloqueó el inicio'
+              : (err?.message || 'error al iniciar');
+            updateTrackHeaderUI(track, 'No se pudo iniciar: ' + reason);
             showNativeVisualStageForYouTube('Audio nativo no disponible');
             if (typeof setPlayingUI === 'function') setPlayingUI(false);
             if ('mediaSession' in navigator) {
@@ -10231,7 +10257,7 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
 </style>
 <script src="twomusic-upgrades.js"></script>
 <script src="./ytmusic.js"></script>
-<script src="./yt-ui.js?v=20261202-audio-only-1"></script>
+<script src="./yt-ui.js?v=20261202-audio-only-2"></script>
 <script>
 (function initAutoMediaSession() {
   if (!('mediaSession' in navigator)) return;
