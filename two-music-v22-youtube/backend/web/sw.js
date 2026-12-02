@@ -1,4 +1,4 @@
-const CACHE_NAME = 'two-music-v48-pwa-search-offline';
+const CACHE_NAME = 'two-music-v49-yt-ui-restored';
 const IMAGE_CACHE_NAME = 'two-music-images-v1';
 
 const NETWORK_TIMEOUT_MS = 3500;
@@ -11,6 +11,7 @@ const APP_SHELL = [
   '/manifest.json',
   '/innnertube-resolver.js',
   '/ytmusic.js',
+  '/yt-ui.js',
   '/twomusic-upgrades.js',
   'https://cdn.tailwindcss.com',
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
