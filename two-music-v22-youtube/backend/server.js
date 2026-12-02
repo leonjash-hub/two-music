@@ -88,7 +88,7 @@ function validateYouTubeUrl(raw) {
   return null;
 }
 
-function runYtDlpRaw(args, timeoutMs = 45000) {
+function runYtDlp(args, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -110,72 +110,12 @@ function runYtDlpRaw(args, timeoutMs = 45000) {
       if (timedOut) return reject(new Error('Tiempo de espera agotado al procesar el video.'));
       if (code !== 0) {
         console.error('[yt-dlp stderr]\n' + stderr.trim());
-        const cleanErr = stderr.split('\n').filter(Boolean).slice(-4).join(' ').trim();
-        const err = new Error(cleanErr || `yt-dlp finalizó con código ${code}`);
-        err.ytdlpStderr = stderr;
-        reject(err);
+        const cleanErr = stderr.split('\n').filter(Boolean).slice(-2).join(' ').trim();
+        return reject(new Error(cleanErr || `yt-dlp finalizó con código ${code}`));
       }
       resolve({ stdout, stderr });
     });
   });
-}
-
-
-// Evita que varias pantallas disparen yt-dlp simultáneamente contra YouTube.
-// Ante 429 / verificación anti-bot, se aplica una pausa global y no se prueban
-// estrategias adicionales que solo empeorarían el bloqueo.
-let ytDlpQueue = Promise.resolve();
-let ytDlpCooldownUntil = 0;
-let ytDlpLastBlockReason = '';
-const YTDLP_BLOCK_COOLDOWN_MS = Math.max(60000, Number(process.env.YTDLP_BLOCK_COOLDOWN_MS) || 10 * 60 * 1000);
-
-function classifyYtDlpError(err) {
-  const msg = `${err?.message || ''}\n${err?.ytdlpStderr || ''}`.toLowerCase();
-  if (msg.includes('429') || msg.includes('too many requests')) return 'HTTP 429: YouTube limitó las solicitudes desde el servidor';
-  if (msg.includes("sign in to confirm") || msg.includes("confirm you're not a bot") || msg.includes('not a bot')) {
-    return 'YouTube exige verificación anti-bot/autenticación';
-  }
-  if (msg.includes('cookies') && (msg.includes('no longer valid') || msg.includes('rotated') || msg.includes('invalid'))) {
-    return 'Las cookies configuradas ya no son válidas';
-  }
-  return '';
-}
-
-function runYtDlp(args, timeoutMs = 45000) {
-  const task = ytDlpQueue.then(async () => {
-    const remaining = ytDlpCooldownUntil - Date.now();
-    if (remaining > 0) {
-      throw new Error(`YouTube temporalmente bloqueado. Reintenta en ${Math.ceil(remaining / 1000)} segundos. Motivo: ${ytDlpLastBlockReason}`);
-    }
-    try {
-      return await runYtDlpRaw(args, timeoutMs);
-    } catch (err) {
-      const blockReason = classifyYtDlpError(err);
-      if (blockReason) {
-        ytDlpLastBlockReason = blockReason;
-        ytDlpCooldownUntil = Date.now() + YTDLP_BLOCK_COOLDOWN_MS;
-        console.warn(`[yt-dlp] Pausa global de ${Math.ceil(YTDLP_BLOCK_COOLDOWN_MS / 1000)}s: ${blockReason}`);
-      }
-      throw err;
-    }
-  });
-  ytDlpQueue = task.catch(() => {});
-  return task;
-}
-
-const searchCache = new Map();
-const searchInflight = new Map();
-function cachedSearch(key, ttlMs, producer) {
-  const now = Date.now();
-  const hit = searchCache.get(key);
-  if (hit && hit.expiresAt > now) return Promise.resolve(hit.value);
-  if (searchInflight.has(key)) return searchInflight.get(key);
-  const pending = Promise.resolve().then(producer).then((value) => {
-    searchCache.set(key, { value, expiresAt: Date.now() + ttlMs });
-    return value;
-  }).finally(() => searchInflight.delete(key));
-  searchInflight.set(key, pending);
-  return pending;
 }
 
 // ================= COOKIES (/etc/secrets/cookies.txt o YT_COOKIES_B64) + PO TOKEN SERVER (V43) =================
@@ -200,7 +140,8 @@ function ensureEnvCookiesFile() {
 function findCookiesSource() {
   const direct = [
     process.env.YT_COOKIES_PATH,
-    '/etc/secrets/cookies.txt'
+    '/etc/secrets/cookies.txt',
+    path.resolve(__dirname, 'cookies.txt')
   ].find((p) => p && fs.existsSync(p));
   if (direct) return direct;
   return ensureEnvCookiesFile();
@@ -407,7 +348,6 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
     } catch (err) {
       lastErr = err;
       console.warn(`[download strategy "${strat.label}" failed]:`, err.message);
-      if (classifyYtDlpError(err)) break;
       const partialFiles = await fsp.readdir(jobDir).catch(() => []);
       for (const f of partialFiles) {
         if (f.startsWith('track.')) {
@@ -422,15 +362,13 @@ async function downloadWithFallback({ cleanUrl, ext, isM4a, bitrate, jobDir }) {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    version: '44',
+    version: '43',
     ytdlp: hasBinary('yt-dlp'),
     ffmpeg: hasBinary('ffmpeg'),
     cookiesConfigured: Boolean(findCookiesSource()),
     potServerRunning,
     potServerUrl: getEffectivePotServerUrl() || null,
     proxiesConfigured: getProxyList().length,
-    ytDlpCooldownSeconds: Math.max(0, Math.ceil((ytDlpCooldownUntil - Date.now()) / 1000)),
-    ytDlpLastBlockReason: ytDlpLastBlockReason || null,
     activeDownloads
   });
 });
@@ -504,17 +442,19 @@ app.get('/api/search', async (req, res) => {
   const tmpDir = path.join(os.tmpdir(), 'twomusic-search-' + crypto.randomBytes(6).toString('hex'));
   try {
     await fsp.mkdir(tmpDir, { recursive: true });
-    const results = await cachedSearch(`search:${q.toLowerCase()}:${searchLimit}`, 10 * 60 * 1000, async () => {
-      const { stdout } = await runYtDlp([
-        ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir }),
-        '--flat-playlist',
-        '--dump-single-json',
-        '--skip-download',
-        `ytsearch${searchLimit}:${q}`
-      ], 30000);
-      const data = JSON.parse(stdout);
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      return entries.filter((e) => e && e.id).slice(0, searchLimit).map((e) => ({
+    const { stdout } = await runYtDlp([
+      ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir }),
+      '--flat-playlist',
+      '--dump-single-json',
+      '--skip-download',
+      `ytsearch${searchLimit}:${q}`
+    ], 30000);
+    const data = JSON.parse(stdout);
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    const results = entries
+      .filter((e) => e && e.id)
+      .slice(0, searchLimit)
+      .map((e) => ({
         id: e.id,
         title: e.title || 'Audio de YouTube',
         author: e.channel || e.uploader || 'YouTube',
@@ -522,7 +462,6 @@ app.get('/api/search', async (req, res) => {
         thumbnail: `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
         url: `https://www.youtube.com/watch?v=${e.id}`
       }));
-    });
     return res.json({ ok: true, results });
   } catch (err) {
     console.error('[search error]', err.message);
@@ -726,17 +665,19 @@ app.post('/api/ytmusic', async (req, res) => {
     try {
       await fsp.mkdir(tmpDir, { recursive: true });
       const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 20);
-      const songs = await cachedSearch(`ytmusic:${term.toLowerCase()}:${safeLimit}`, 10 * 60 * 1000, async () => {
-        const { stdout } = await runYtDlp([
-          ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir }),
-          '--flat-playlist',
-          '--dump-single-json',
-          '--skip-download',
-          `ytsearch${safeLimit}:${term}`
-        ], 30000);
-        const data = JSON.parse(stdout);
-        const entries = Array.isArray(data.entries) ? data.entries : [];
-        return entries.filter((e) => e && e.id).map((e) => ({
+      const { stdout } = await runYtDlp([
+        ...getBaseYtDlpArgs({ useCookies: false, cookieDir: tmpDir }),
+        '--flat-playlist',
+        '--dump-single-json',
+        '--skip-download',
+        `ytsearch${safeLimit}:${term}`
+      ], 30000);
+
+      const data = JSON.parse(stdout);
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      const songs = entries
+        .filter((e) => e && e.id)
+        .map((e) => ({
           id: e.id,
           videoId: e.id,
           title: e.title || 'Audio de YouTube',
@@ -745,7 +686,6 @@ app.post('/api/ytmusic', async (req, res) => {
           cover: `https://i.ytimg.com/vi/${e.id}/hqdefault.jpg`,
           streamUrl: `/api/yt-stream/${e.id}`
         }));
-      });
 
       return res.json({ ok: true, songs, artists: [], albums: [] });
     } finally {
@@ -757,6 +697,9 @@ app.post('/api/ytmusic', async (req, res) => {
   }
 });
 
+// Rutas de tendencias globales y ranking de Radar.
+app.use(require('./youtube-rankings.routes'));
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Two Music YouTube Backend v44 escuchando en http://0.0.0.0:${PORT}`);
+  console.log(`Two Music YouTube Backend v43 escuchando en http://0.0.0.0:${PORT}`);
 });

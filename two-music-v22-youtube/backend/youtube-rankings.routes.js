@@ -1,13 +1,137 @@
-// Two Music — YouTube global trends + first-party community rankings.
-// Mount in existing Express server: app.use(require('./youtube-rankings.routes'));
+// Two Music — tendencias musicales globales y ranking de Radar.
+// Requiere YOUTUBE_API_KEY para tendencias y SUPABASE_URL +
+// SUPABASE_SERVICE_ROLE_KEY para consultar radar_tracks.
 'use strict';
 const express = require('express');
 const router = express.Router();
-const YT = 'https://www.googleapis.com/youtube/v3';
-const env = () => ({ key: process.env.YOUTUBE_API_KEY, supa: (process.env.SUPABASE_URL||'').replace(/\/$/,''), service: process.env.SUPABASE_SERVICE_ROLE_KEY });
-function config(res){const e=env();if(!e.key){res.status(503).json({ok:false,error:'Falta configurar YOUTUBE_API_KEY en Render.'});return null;}if(!e.supa||!e.service){res.status(503).json({ok:false,error:'Faltan SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en Render.'});return null;}return e;}
-async function ytChart(region){const e=env();const u=new URL(YT+'/videos');u.search=new URLSearchParams({part:'snippet,statistics',chart:'mostPopular',regionCode:region,videoCategoryId:'10',maxResults:'50',key:e.key});const r=await fetch(u);const j=await r.json();if(!r.ok)throw new Error(j.error?.message||'YouTube Data API no disponible.');return (j.items||[]).map(v=>({id:v.id,title:v.snippet?.title||'Sin título',artist:v.snippet?.channelTitle||'Artista',thumbnail:v.snippet?.thumbnails?.high?.url||v.snippet?.thumbnails?.medium?.url||'',viewCount:Number(v.statistics?.viewCount||0),publishedAt:v.snippet?.publishedAt||null,url:'https://www.youtube.com/watch?v='+v.id}));}
-async function rpc(name,args){const e=env();const r=await fetch(e.supa+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:e.service,Authorization:'Bearer '+e.service,'Content-Type':'application/json'},body:JSON.stringify(args)});const t=await r.text();let j;try{j=t?JSON.parse(t):null}catch{j=t}if(!r.ok)throw new Error(typeof j==='object'?(j.message||j.details||JSON.stringify(j)):String(j));return j;}
-router.get('/api/music/trending',async(req,res)=>{const e=config(res);if(!e)return;try{const requested=String(req.query.region||'GLOBAL').toUpperCase();let items,markets;if(requested==='GLOBAL'){markets=['US','MX','PE','ES'];const lists=await Promise.all(markets.map(ytChart));const merged=new Map();lists.forEach((list,i)=>list.forEach(v=>{const old=merged.get(v.id);if(old){old.marketCount++;old.markets.push(markets[i]);old.viewCount=Math.max(old.viewCount,v.viewCount);}else merged.set(v.id,{...v,marketCount:1,markets:[markets[i]]});}));items=[...merged.values()].sort((a,b)=>b.marketCount-a.marketCount||b.viewCount-a.viewCount).slice(0,50);}else{if(!/^[A-Z]{2}$/.test(requested))return res.status(400).json({ok:false,error:'Código de región no válido.'});markets=[requested];items=(await ytChart(requested)).map(v=>({...v,marketCount:1,markets:[requested]}));}res.set('Cache-Control','public, max-age=300');res.json({ok:true,source:'YouTube Data API · mostPopular · Music',region:requested,markets,metric:'viewCount',items});}catch(err){res.status(502).json({ok:false,error:err.message});}});
-router.get('/api/music/community-rankings',async(req,res)=>{const e=config(res);if(!e)return;const period=String(req.query.period||'week');const days=period==='week'?7:period==='month'?30:0;if(!days)return res.status(400).json({ok:false,error:'period debe ser week o month.'});try{const data=await rpc('tm_community_rankings',{p_days:days});res.set('Cache-Control','public, max-age=120');res.json({ok:true,source:'Two Music community plays',period,days,items:(data||[]).map(x=>({id:'rad-'+x.track_id,dbId:x.track_id,title:x.title,artist:x.artist_name,thumbnail:x.cover_url||'',plays:Number(x.play_count||0),isCommunity:true,url:x.audio_url}))});}catch(err){res.status(502).json({ok:false,error:err.message});}});
-module.exports=router;
+const YT_API = 'https://www.googleapis.com/youtube/v3';
+
+function getSupabaseConfig() {
+  return {
+    url: String(process.env.SUPABASE_URL || '').replace(/\/+$/, ''),
+    key: String(process.env.SUPABASE_SERVICE_ROLE_KEY || '')
+  };
+}
+
+function parseJson(text) {
+  try { return text ? JSON.parse(text) : null; }
+  catch { return text; }
+}
+
+async function getYouTubeMusicChart(region) {
+  const key = String(process.env.YOUTUBE_API_KEY || '').trim();
+  if (!key) throw new Error('Falta configurar YOUTUBE_API_KEY en Render.');
+  const url = new URL(YT_API + '/videos');
+  url.search = new URLSearchParams({
+    part: 'snippet,statistics',
+    chart: 'mostPopular',
+    regionCode: region,
+    videoCategoryId: '10',
+    maxResults: '50',
+    key
+  }).toString();
+  const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  const payload = parseJson(await response.text());
+  if (!response.ok) {
+    const message = payload && typeof payload === 'object'
+      ? (payload.error?.message || payload.message)
+      : String(payload || 'YouTube Data API no disponible.');
+    throw new Error(message || 'YouTube Data API no disponible.');
+  }
+  return (payload?.items || []).map(video => ({
+    id: String(video.id || ''),
+    title: video.snippet?.title || 'Sin título',
+    artist: video.snippet?.channelTitle || 'Artista',
+    thumbnail: video.snippet?.thumbnails?.high?.url || video.snippet?.thumbnails?.medium?.url || '',
+    viewCount: Number(video.statistics?.viewCount || 0),
+    publishedAt: video.snippet?.publishedAt || null,
+    url: 'https://www.youtube.com/watch?v=' + encodeURIComponent(video.id || '')
+  })).filter(item => item.id);
+}
+
+async function getRadarRows(period) {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) throw new Error('Faltan SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en Render.');
+  const orderColumn = period === 'month' ? 'plays_month' : 'plays_week';
+  const query = new URLSearchParams({
+    select: 'id,title,artist_name,genre,audio_url,cover_url,plays_week,plays_month,created_at',
+    order: orderColumn + '.desc,created_at.desc',
+    limit: '50'
+  });
+  const response = await fetch(url + '/rest/v1/radar_tracks?' + query.toString(), {
+    headers: {
+      apikey: key,
+      Authorization: 'Bearer ' + key,
+      Accept: 'application/json'
+    }
+  });
+  const payload = parseJson(await response.text());
+  if (!response.ok) {
+    const message = payload && typeof payload === 'object'
+      ? (payload.message || payload.details || payload.hint)
+      : String(payload || 'No se pudo consultar radar_tracks.');
+    throw new Error(message || 'No se pudo consultar radar_tracks.');
+  }
+  return Array.isArray(payload) ? payload : [];
+}
+
+// Tendencias de YouTube: combina US, MX, PE y ES; cuenta en cuántos mercados aparece.
+router.get('/api/music/trending', async (req, res) => {
+  try {
+    const requested = String(req.query.region || 'GLOBAL').toUpperCase();
+    let markets;
+    if (requested === 'GLOBAL') markets = ['US', 'MX', 'PE', 'ES'];
+    else if (/^[A-Z]{2}$/.test(requested)) markets = [requested];
+    else return res.status(400).json({ ok: false, error: 'Código de región no válido.' });
+
+    const lists = await Promise.all(markets.map(getYouTubeMusicChart));
+    const merged = new Map();
+    lists.forEach((list, index) => list.forEach(item => {
+      const existing = merged.get(item.id);
+      if (existing) {
+        existing.marketCount += 1;
+        existing.markets.push(markets[index]);
+        existing.viewCount = Math.max(existing.viewCount, item.viewCount);
+      } else {
+        merged.set(item.id, { ...item, marketCount: 1, markets: [markets[index]] });
+      }
+    }));
+    const items = [...merged.values()]
+      .sort((a, b) => b.marketCount - a.marketCount || b.viewCount - a.viewCount)
+      .slice(0, 50);
+    res.set('Cache-Control', 'public, max-age=300');
+    return res.json({ ok: true, source: 'YouTube Data API · mostPopular · Music', region: requested, markets, metric: 'viewCount', items });
+  } catch (error) {
+    console.error('[music trending]', error.message);
+    return res.status(502).json({ ok: false, error: error.message || 'No se pudieron cargar las tendencias de YouTube.' });
+  }
+});
+
+// Radar: utiliza exclusivamente columnas confirmadas de public.radar_tracks.
+router.get('/api/music/community-rankings', async (req, res) => {
+  const period = String(req.query.period || 'week').toLowerCase();
+  if (!['week', 'month'].includes(period)) {
+    return res.status(400).json({ ok: false, error: 'period debe ser week o month.' });
+  }
+  try {
+    const rows = await getRadarRows(period);
+    const items = rows.map(row => ({
+      id: 'rad-' + row.id,
+      dbId: row.id,
+      title: row.title || 'Canción sin título',
+      artist: row.artist_name || 'Artista independiente',
+      thumbnail: row.cover_url || '',
+      plays: Number(period === 'week' ? row.plays_week : row.plays_month) || 0,
+      isCommunity: true,
+      url: row.audio_url || '',
+      genre: row.genre || 'Independiente'
+    }));
+    res.set('Cache-Control', 'public, max-age=60');
+    return res.json({ ok: true, source: 'Two Music · radar_tracks', period, items });
+  } catch (error) {
+    console.error('[community rankings]', error.message);
+    return res.status(502).json({ ok: false, error: error.message || 'No se pudo cargar el ranking de la comunidad.' });
+  }
+});
+
+module.exports = router;
