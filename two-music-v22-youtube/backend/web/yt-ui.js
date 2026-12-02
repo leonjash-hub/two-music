@@ -75,7 +75,8 @@
       url: item.streamUrl || item.audioUrl || null,
       isCloud: false,
       remoteOnly: false,
-      isYTMStream: true
+      isYTMStream: true,
+      isYouTubeStream: true
     };
   }
 
@@ -310,7 +311,13 @@
         }
       } catch (_) {}
 
-      await window.playTrackById(track.id);
+      // YouTube Music debe usar el motor HTMLAudioElement de Two Music.
+      // No pasar por un reproductor/iframe de video de YouTube.
+      if (typeof window.playYouTubeStreamTrack === 'function') {
+        await window.playYouTubeStreamTrack(track);
+      } else {
+        await window.playTrackById(track.id);
+      }
     } finally {
       if (btnEl) {
         btnEl.disabled = false;

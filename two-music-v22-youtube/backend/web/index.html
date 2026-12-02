@@ -8440,7 +8440,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
         navigator.storage.persist().catch(() => {});
       }
 
-fetch('https://two-music-downloader.onrender.com/health', { mode: 'no-cors' }).catch(() => {});
+fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => {});
       const YT_SAVED_KEY = 'tm_saved_yt_tracks_v1';
       const nativeAudio = document.getElementById('audioEngine');
       if (nativeAudio) {
@@ -8842,7 +8842,7 @@ fetch('https://two-music-downloader.onrender.com/health', { mode: 'no-cors' }).c
         const renderBase = (
           window.TwoMusicResolver?.RENDER_BASE ||
           window.RENDER_API_BASE ||
-          'https://two-music-downloader.onrender.com'
+          'https://two-music.onrender.com'
         ).replace(/\/+$/, '');
 
         const streamUrl = `${renderBase}/api/yt-stream/${encodeURIComponent(track.ytVideoId)}`;
@@ -8875,29 +8875,43 @@ fetch('https://two-music-downloader.onrender.com/health', { mode: 'no-cors' }).c
             };
             audio.addEventListener('playing', onStreamPlaying);
 
-            // Si el stream falla (ej. Render dormido o error 500), caer al respaldo iframe sin romper la app
-            const onStreamError = async () => {
+            // Mantener YouTube Music en modo solo audio. Si el stream falla,
+            // no abrir un iframe de video: informar el error y conservar el reproductor nativo.
+            const onStreamError = () => {
               audio.removeEventListener('error', onStreamError);
               if (String(currentTrack?.id) !== String(track.id)) return;
               if (!audio.paused && audio.currentTime > 0) return;
-              console.warn('Stream /api/yt-stream falló, activando respaldo iframe...');
-              updateTrackHeaderUI(track);
-              ytFallbackIframeActive = true;
-              await startFallbackYouTubeIframe(track.ytVideoId);
+              console.warn('Stream /api/yt-stream falló; no se activará video de respaldo.');
+              ytFallbackIframeActive = false;
+              if (typeof setPlayingUI === 'function') setPlayingUI(false);
+              updateTrackHeaderUI(track, 'Audio no disponible · vuelve a intentar');
+              showNativeVisualStageForYouTube('Solo audio · stream no disponible');
+              if ('mediaSession' in navigator) {
+                try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
+              }
+              if (typeof window.syncFullPlayerUI === 'function') window.syncFullPlayerUI();
             };
             audio.addEventListener('error', onStreamError, { once: true });
 
             await audio.play();
             return;
           } catch (err) {
-            console.warn('Error iniciando stream directo, activando respaldo iframe:', err);
+            console.warn('No se pudo iniciar el stream de audio de YouTube Music:', err);
+            ytFallbackIframeActive = false;
+            if (typeof setPlayingUI === 'function') setPlayingUI(false);
+            updateTrackHeaderUI(track, 'No se pudo iniciar el audio · reintenta');
+            showNativeVisualStageForYouTube('Solo audio · error de conexión');
+            if ('mediaSession' in navigator) {
+              try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
+            }
+            if (typeof window.syncFullPlayerUI === 'function') window.syncFullPlayerUI();
           }
+          return;
         }
 
-        // Respaldo con iframe solo si el navegador bloqueó el audio nativo
-        updateTrackHeaderUI(track);
-        ytFallbackIframeActive = true;
-        await startFallbackYouTubeIframe(track.ytVideoId);
+        // Sin elemento de audio disponible, no abrir un video de respaldo.
+        updateTrackHeaderUI(track, 'Reproductor de audio no disponible');
+        if (typeof setPlayingUI === 'function') setPlayingUI(false);
       };
 
  // Prepara YouTube antes del toque del usuario; el toque en «Escuchar» podrá
