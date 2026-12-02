@@ -1,4 +1,4 @@
-const CACHE_NAME = 'two-music-v49-yt-ui-restored';
+const CACHE_NAME = 'two-music-v48-audio-library-fix';
 const IMAGE_CACHE_NAME = 'two-music-images-v1';
 
 const NETWORK_TIMEOUT_MS = 3500;
@@ -9,14 +9,7 @@ const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.json',
-  '/innnertube-resolver.js',
-  '/ytmusic.js',
-  '/yt-ui.js',
-  '/twomusic-upgrades.js',
-  'https://cdn.tailwindcss.com',
-  'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
-  'https://sdk.mercadopago.com/js/v2',
-  'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap',
+  '/innertube-resolver.js',
   '/icon-192.png',
   '/icon-512.png',
   '/icon.svg'
@@ -214,20 +207,16 @@ self.addEventListener('install', (event) => {
       await Promise.all(
         APP_SHELL.map(async (path) => {
           const url = new URL(path, self.location.origin).href;
-          const isExternal = new URL(url).origin !== self.location.origin;
-          // Los scripts/estilos clásicos de terceros pueden llegar como respuesta opaca.
-          // Se precargan en modo no-cors para poder reutilizarlos si luego no hay internet.
           const request = new Request(url, {
-            cache: 'reload',
-            mode: isExternal ? 'no-cors' : 'same-origin'
+            cache: 'reload'
           });
 
           try {
-            const response = await fetchWithTimeout(request, isExternal ? 9000 : NETWORK_TIMEOUT_MS);
-            const cacheable = response && (response.ok || response.type === 'opaque');
+            const response = await fetchWithTimeout(request);
 
-            if (cacheable) {
+            if (response && response.ok) {
               const cleaned = await cleanResponse(response.clone());
+
               await cachePut(CACHE_NAME, request, cleaned);
 
               if (/\.(png|svg)$/i.test(path)) {
@@ -374,8 +363,7 @@ self.addEventListener('fetch', (event) => {
 
   const networkPromise = fetchAndCache(
     request,
-    CACHE_NAME,
-    !isSameOrigin
+    CACHE_NAME
   ).catch(() => null);
 
   event.waitUntil(networkPromise.then(() => undefined));

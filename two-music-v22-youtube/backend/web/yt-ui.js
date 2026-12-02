@@ -311,12 +311,10 @@
         }
       } catch (_) {}
 
-      // YouTube Music debe usar el motor HTMLAudioElement de Two Music.
-      // No pasar por un reproductor/iframe de video de YouTube.
       if (typeof window.playYouTubeStreamTrack === 'function') {
         await window.playYouTubeStreamTrack(track);
       } else {
-        await window.playTrackById(track.id);
+        throw new Error('El reproductor de audio nativo de Two Music no está disponible.');
       }
     } finally {
       if (btnEl) {

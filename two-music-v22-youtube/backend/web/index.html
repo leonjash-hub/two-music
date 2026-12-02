@@ -2214,6 +2214,18 @@
       const vid = tmVideoIdFromTrack(trackOrId);
       return !!vid && tmDeletedTrackIds.has('yt-stream-' + vid);
     };
+    // Detecta el mismo tema aunque el ID local y el ID sincronizado sean distintos.
+    // Solo considera recuperada una pista cuando existe un Blob de audio real en IndexedDB.
+    function tmHasLocalAudioMatch(track, localTracks = userCloudTracks) {
+      if (!track || !Array.isArray(localTracks)) return false;
+      const id = String(track.id || '');
+      const videoId = tmVideoIdFromTrack(track);
+      return localTracks.some(local => {
+        if (!local || !local.blob || Number(local.blob.size) <= 0) return false;
+        if (String(local.id) === id) return true;
+        return !!videoId && tmVideoIdFromTrack(local) === videoId;
+      });
+    }
     let tmStoragePersistent = null;
 
     function tmSafeCoverForSync(cover, sourceUrl) {
@@ -2304,7 +2316,10 @@
             favorites = (remote.favorites || []).map(String).filter(fid => !tmIsTrackDeleted(fid));
           }
           tmRemoteTracks = (Array.isArray(remote.track_metadata) ? remote.track_metadata : [])
-            .filter(t => t?.id && !localIds.has(String(t.id)) && !tmIsTrackDeleted(t))
+            .filter(t => t?.id && !localIds.has(String(t.id)) &&
+              !localTracks.some(local => local?.blob && Number(local.blob.size) > 0 &&
+                tmVideoIdFromTrack(t) && tmVideoIdFromTrack(local) === tmVideoIdFromTrack(t)) &&
+              !tmIsTrackDeleted(t))
             .map(t => ({
               ...t,
               id: String(t.id),
@@ -2447,7 +2462,7 @@
       const badge = document.getElementById('storagePersistBadge');
       if (!badge) return;
       const localCount = (userCloudTracks || []).length;
-      const cloudOnlyCount = (tmRemoteTracks || []).filter(r => !(userCloudTracks || []).some(l => String(l.id) === String(r.id))).length;
+      const cloudOnlyCount = (tmRemoteTracks || []).filter(r => !tmHasLocalAudioMatch(r, userCloudTracks || [])).length;
       let extra = '';
       try {
         if (navigator.storage?.estimate) {
@@ -3289,7 +3304,7 @@
     // Recuperación voluntaria en lote: copia desde el PC los audios que aún no están en este dispositivo.
     window.tmRecoverAllFromPC = function() {
       const missing = (tmRemoteTracks || []).filter(track =>
-        track && !userCloudTracks.some(local => String(local.id) === String(track.id)) && !tmDownloadState.has(String(track.id))
+        track && !tmHasLocalAudioMatch(track, userCloudTracks) && !tmDownloadState.has(String(track.id))
       );
       if (!missing.length) {
         alert('No hay canciones pendientes de recuperar desde otro dispositivo.');
@@ -4093,7 +4108,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
       const usedBytes = userCloudTracks.reduce((a, t) => a + (t.size || 0), 0);
       const usedMB = (usedBytes / 1048576).toFixed(1);
       const limitLabel = limitBytes >= 1073741824 ? (limitBytes / 1073741824).toFixed(0) + ' GB' : (limitBytes / 1048576).toFixed(0) + ' MB';
-      const cloudOnlyCount = tmRemoteTracks.filter(r => !userCloudTracks.some(l => String(l.id) === String(r.id))).length;
+      const cloudOnlyCount = tmRemoteTracks.filter(r => !tmHasLocalAudioMatch(r, userCloudTracks)).length;
       // El tamaño calculado aquí es local; Supabase solo contiene metadatos en esta versión.
       document.getElementById('storageText').textContent = `${usedMB} MB local / límite ${limitLabel}`;
       document.getElementById('storageMobileText').textContent = `${usedMB} MB local`;
@@ -4104,7 +4119,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
 
     const getAllTracks = () => {
       const transientYouTube = window.tmTransientTracks instanceof Map ? Array.from(window.tmTransientTracks.values()) : [];
-      const base = [...userCloudTracks, ...tmRemoteTracks.filter(r => !userCloudTracks.some(l => String(l.id) === String(r.id))), ...indieTracks, ...transientYouTube];
+      const base = [...userCloudTracks, ...tmRemoteTracks.filter(r => !tmHasLocalAudioMatch(r, userCloudTracks)), ...indieTracks, ...transientYouTube];
       let savedYouTube = [];
       try {
         const raw = JSON.parse(localStorage.getItem('tm_saved_yt_tracks_v1') || '[]');
@@ -4841,7 +4856,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
       hero.classList.add('hidden');
 
       let list = [];
-      if (currentView === 'cloud') { title.textContent = 'Mi Biblioteca Offline'; sub.textContent = 'Tus canciones y videos guardados en tu dispositivo (sin gastar datos)'; list = [...userCloudTracks,...tmRemoteTracks.filter(r=>!userCloudTracks.some(l=>String(l.id)===String(r.id)))]; if (!list.length && !search) empty.classList.remove('hidden'); }
+      if (currentView === 'cloud') { title.textContent = 'Mi Biblioteca Offline'; sub.textContent = 'Tus canciones y videos guardados en tu dispositivo (sin gastar datos)'; list = [...userCloudTracks,...tmRemoteTracks.filter(r=>!tmHasLocalAudioMatch(r,userCloudTracks))]; if (!list.length && !search) empty.classList.remove('hidden'); }
       else if (currentView === 'radar') { title.textContent = 'Radar Independiente'; sub.textContent = 'Música publicada por artistas de la comunidad Two Music'; list = [...indieTracks]; }
       else if (currentView === 'global') { title.textContent = 'Éxitos Globales'; sub.textContent = 'Tendencias musicales actuales de YouTube · visualizaciones públicas'; list = []; }
       else if (currentView === 'week') { title.textContent = 'Top de la Semana'; sub.textContent = 'Lo más escuchado por la comunidad Two Music en los últimos 7 días'; list = []; }
@@ -4865,7 +4880,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
 
       const recoverFromPcBtn = document.getElementById('tmRecoverFromPcBtn');
       if (recoverFromPcBtn) {
-        const missingLocalCount = (tmRemoteTracks || []).filter(track => !userCloudTracks.some(local => String(local.id) === String(track.id))).length;
+        const missingLocalCount = (tmRemoteTracks || []).filter(track => !tmHasLocalAudioMatch(track, userCloudTracks)).length;
         recoverFromPcBtn.classList.toggle('hidden', currentView !== 'cloud' || missingLocalCount === 0);
         recoverFromPcBtn.textContent = `↻ Recuperar ${missingLocalCount} desde PC`;
       }
@@ -4914,7 +4929,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
         if (dlState) {
           statusBadgeHTML = `<span data-dl-badge="${t.id}" class="text-[10px] px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-400/30 font-semibold">${dlState.label}</span>`;
         } else if (t.isCloud && t.remoteOnly) {
-          statusBadgeHTML = `<span data-dl-badge="${t.id}" class="text-[10px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-400/25 font-semibold">Audio no descargado · solo metadatos</span>`;
+          statusBadgeHTML = `<span data-dl-badge="${t.id}" class="text-[10px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-400/25 font-semibold">☁ En tu biblioteca · pendiente de descarga</span>`;
         } else if (t.isCloud) {
           statusBadgeHTML = `<span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-400/35 font-bold">✓ ${hasVideo ? 'Video Offline' : 'Descargada'}</span>${t.size ? `<span class="text-[10px] text-zinc-500">${(t.size / 1048576).toFixed(1)} MB</span>` : ''}`;
         } else if (inCloud) {
@@ -4931,7 +4946,7 @@ La transferencia se realizará una por una y no borrará los archivos del PC. ¿
             cloudActionHTML = `<button data-dl-btn="${t.id}" disabled class="px-2.5 h-8 rounded-lg border border-amber-400/35 bg-amber-500/20 text-amber-200 flex items-center justify-center text-[11px] font-bold cursor-wait whitespace-nowrap">${dlState.label}</button>`;
           } else if (t.remoteOnly) {
             cloudActionHTML = `
-              <button data-dl-btn="${t.id}" onclick="event.stopPropagation();enqueueOfflineDownload('${t.id}')" class="px-2.5 h-8 rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/15 hover:bg-[#D4AF37]/25 text-[#F3E5AB] flex items-center justify-center text-[11px] font-bold transition whitespace-nowrap" title="${t.sourceUrl ? 'Descargar audio y guardar sin internet en este dispositivo' : 'Traer MP3 desde tu PC por P2P'}">${t.sourceUrl ? '⬇ Offline' : '📡 Traer PC'}</button>
+              <button data-dl-btn="${t.id}" onclick="event.stopPropagation();enqueueOfflineDownload('${t.id}')" class="px-2.5 h-8 rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/15 hover:bg-[#D4AF37]/25 text-[#F3E5AB] flex items-center justify-center text-[11px] font-bold transition whitespace-nowrap" title="${t.sourceUrl ? 'Descargar audio y guardar sin internet en este dispositivo' : 'Traer MP3 desde tu PC por P2P'}">${t.sourceUrl ? '⬇ Descargar' : '📡 Traer PC'}</button>
               <button onclick="removeCloudTrack('${t.id}',event)" class="w-8 h-8 rounded-lg bg-white/5 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 flex items-center justify-center text-xs" title="Eliminar canción de todos los dispositivos"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg></button>`;
           } else {
             cloudActionHTML = `
@@ -8835,7 +8850,7 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
         // Primero intentar audio HTML5 nativo también en iPhone/iPad.
         // Es la única ruta de esta app que puede mantener una sesión de audio
         // del navegador activa al cambiar de app o bloquear la pantalla.
-        // El IFrame queda únicamente como respaldo si el stream no está disponible.
+        // No se usa IFrame como respaldo: esta ruta debe ser solo audio nativo.
         ytFallbackIframeActive = false;
 
         // 2. Obtener la URL base de tu servidor en Render (la misma que usa TwoMusicResolver)
@@ -8875,42 +8890,43 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
             };
             audio.addEventListener('playing', onStreamPlaying);
 
-            // Mantener YouTube Music en modo solo audio. Si el stream falla,
-            // no abrir un iframe de video: informar el error y conservar el reproductor nativo.
+            // Si el stream falla, informar el error sin abrir un video de YouTube.
             const onStreamError = () => {
               audio.removeEventListener('error', onStreamError);
               if (String(currentTrack?.id) !== String(track.id)) return;
-              if (!audio.paused && audio.currentTime > 0) return;
-              console.warn('Stream /api/yt-stream falló; no se activará video de respaldo.');
+              console.error('[Two Music] Falló el stream de audio nativo:', audio.error || 'Error desconocido');
               ytFallbackIframeActive = false;
+              userExplicitlyPaused = true;
+              try { audio.pause(); } catch (_) {}
+              updateTrackHeaderUI(track, 'Audio no disponible · reintenta');
+              showNativeVisualStageForYouTube('No se pudo cargar el audio');
               if (typeof setPlayingUI === 'function') setPlayingUI(false);
-              updateTrackHeaderUI(track, 'Audio no disponible · vuelve a intentar');
-              showNativeVisualStageForYouTube('Solo audio · stream no disponible');
               if ('mediaSession' in navigator) {
                 try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
               }
-              if (typeof window.syncFullPlayerUI === 'function') window.syncFullPlayerUI();
             };
             audio.addEventListener('error', onStreamError, { once: true });
 
             await audio.play();
             return;
           } catch (err) {
-            console.warn('No se pudo iniciar el stream de audio de YouTube Music:', err);
+            console.error('[Two Music] No se pudo iniciar el audio nativo:', err);
             ytFallbackIframeActive = false;
-            if (typeof setPlayingUI === 'function') setPlayingUI(false);
+            userExplicitlyPaused = true;
+            try { audio.pause(); } catch (_) {}
             updateTrackHeaderUI(track, 'No se pudo iniciar el audio · reintenta');
-            showNativeVisualStageForYouTube('Solo audio · error de conexión');
+            showNativeVisualStageForYouTube('Audio nativo no disponible');
+            if (typeof setPlayingUI === 'function') setPlayingUI(false);
             if ('mediaSession' in navigator) {
               try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
             }
-            if (typeof window.syncFullPlayerUI === 'function') window.syncFullPlayerUI();
+            return;
           }
-          return;
         }
 
-        // Sin elemento de audio disponible, no abrir un video de respaldo.
+        ytFallbackIframeActive = false;
         updateTrackHeaderUI(track, 'Reproductor de audio no disponible');
+        showNativeVisualStageForYouTube('Reproductor de audio no disponible');
         if (typeof setPlayingUI === 'function') setPlayingUI(false);
       };
 
@@ -10215,7 +10231,7 @@ fetch('https://two-music.onrender.com/health', { mode: 'no-cors' }).catch(() => 
 </style>
 <script src="twomusic-upgrades.js"></script>
 <script src="./ytmusic.js"></script>
-<script src="./yt-ui.js"></script>
+<script src="./yt-ui.js?v=20261202-audio-only-1"></script>
 <script>
 (function initAutoMediaSession() {
   if (!('mediaSession' in navigator)) return;
